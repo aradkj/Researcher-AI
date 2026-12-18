@@ -1,0 +1,965 @@
+"""Deterministic research quality engines: chunking, provenance, dedup, verification, calibration."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.core.security import extract_domain
+
+VerificationStatus = Literal[
+    "supported",
+    "partially_supported",
+    "unsupported",
+    "contradicted",
+    "unverifiable",
+]
+ExcerptMatchStatus = Literal["exact", "normalized", "approximate", "unverified"]
+ConfidenceLevel = Literal["high", "medium", "low", "insufficient"]
+
+STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "into", "about", "what", "how", "are", "is",
+        "was", "were", "does", "that", "this", "their", "they", "them", "been", "being",
+        "have", "has", "had", "will", "would", "could", "should", "may", "might", "can",
+        "than", "then", "also", "very", "more", "most", "such", "only", "each", "some",
+        "when", "where", "which", "while", "whereas", "between", "under", "over", "both",
+        "in", "on", "of", "to", "at", "by", "as", "an", "a", "it", "its", "or", "be",
+    }
+)
+NEGATION_WORDS = frozenset(
+    {
+        "not", "no", "never", "none", "neither", "cannot", "cant", "doesn", "doesnt",
+        "dont", "isn", "isnt", "wasn", "wasnt", "aren", "arent", "won", "wont",
+        "without", "lacks", "lack", "unsupported", "absent", "unable", "fails", "fail",
+        "false", "unlikely", "impossible", "excluded", "disables", "disabled",
+    }
+)
+HEDGING_WORDS = frozenset(
+    {
+        "may", "might", "could", "possibly", "possible", "potential", "potentially",
+        "appears", "appear", "likely", "suggests", "suggest", "suggested",
+        "estimated", "estimate", "unclear", "perhaps", "tentative", "seem", "seems",
+    }
+)
+CORRELATION_TERMS = frozenset(
+    {"correlated", "correlates", "correlation", "associated", "association", "linked", "coincides", "coincide"}
+)
+CAUSAL_TERMS = frozenset(
+    {"causes", "caused", "cause", "causing", "induces", "induce", "produces", "proves", "proven"}
+)
+CAUSAL_PHRASE_RE = re.compile(r"\b(?:leads?\s+to|results?\s+in|due\s+to|drives?|triggers?)\b", re.IGNORECASE)
+CONDITIONAL_PHRASE_RE = re.compile(
+    r"\b(?:only\s+when|only\s+if|unless|provided\s+that|when\s+enabled|requires?|under\s+certain|conditionally|in\s+some\s+cases)\b",
+    re.IGNORECASE,
+)
+UNIVERSAL_TERMS = frozenset(
+    {"always", "every", "unconditionally", "guaranteed", "guarantees", "automatically", "universally"}
+)
+UPPER_BOUND_RE = re.compile(r"\b(?:up\s+to|at\s+most|maximum\s+of|max|under|less\s+than|below)\b", re.IGNORECASE)
+LOWER_BOUND_RE = re.compile(r"\b(?:at\s+least|minimum\s+of|min|over|more\s+than|above|exceeds?)\b", re.IGNORECASE)
+
+NUMBER_UNIT_RE = re.compile(
+    r"(?P<prefix>\$|€|£)?\s*(?P<val>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+    r"(?P<unit>%|percent|pct|ms|sec|secs|seconds?|s|min|mins|minutes?|hours?|h|days?|years?|yr|gb|tb|mb|kb|bytes?|x|times|€|eur|usd|gbp|\$)?(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+VERSION_RE = re.compile(
+    r"\b(?:(?:postgresql|postgres|python|node|react|version|ver\.?|v)\s*)(\d+(?:\.\d+)*)\b",
+    re.IGNORECASE,
+)
+ENTITY_RE = re.compile(r"\b[A-Z][A-Za-z0-9_-]{1,}(?:\s+[A-Z][A-Za-z0-9_-]{1,}){0,2}\b")
+
+
+# ---------------------------------------------------------------------------
+# Strict Pydantic Models (extra="forbid")
+# ---------------------------------------------------------------------------
+
+
+class DecomposedClauseResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    clause: str
+    status: VerificationStatus
+    matched_evidence_ids: list[str] = Field(default_factory=list)
+    mismatches: list[str] = Field(default_factory=list)
+
+
+class VerificationResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str
+    original_claim: str
+    decomposed_claims: list[DecomposedClauseResult] = Field(default_factory=list)
+    verification_status: VerificationStatus
+    supporting_evidence_ids: list[str] = Field(default_factory=list)
+    contradicting_evidence_ids: list[str] = Field(default_factory=list)
+    missing_evidence: str | None = None
+    numeric_consistency: bool = True
+    temporal_consistency: bool = True
+    rationale: str
+    verification_method: str = "deterministic_grounding_v1"
+
+
+class ConfidenceBreakdown(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    score: float
+    level: ConfidenceLevel
+    components: dict[str, float] = Field(default_factory=dict)
+    penalties: dict[str, float] = Field(default_factory=dict)
+    independent_domains: int = 0
+    total_claims: int = 0
+    supported_claims: int = 0
+    partial_claims: int = 0
+    unsupported_claims: int = 0
+    contradicted_claims: int = 0
+    unverifiable_claims: int = 0
+    explanation: str
+
+
+# ---------------------------------------------------------------------------
+# 1. Deterministic Chunking
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class SourceChunk:
+    chunk_id: str
+    index: int
+    start_char: int
+    end_char: int
+    text: str
+
+
+def _stable_id(prefix: str, *parts: str) -> str:
+    digest = hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{prefix}-{digest}"
+
+
+def chunk_source_text(
+    source_id: str,
+    text: str,
+    *,
+    chunk_size: int = 1200,
+    overlap: int = 120,
+    max_chunks: int = 4,
+) -> tuple[list[SourceChunk], bool]:
+    """Deterministically chunk text on paragraph/sentence boundaries with controlled overlap.
+
+    Returns `(chunks, truncated)`.
+    """
+    cleaned = re.sub(r"\r\n?", "\n", text or "").strip()
+    if not cleaned:
+        return [], False
+    if chunk_size < 100:
+        raise ValueError("chunk_size must be at least 100 characters.")
+    if overlap < 0 or overlap >= chunk_size:
+        raise ValueError("overlap must be non-negative and smaller than chunk_size.")
+
+    if len(cleaned) <= chunk_size:
+        cid = _stable_id("chk", source_id, "0", cleaned[:64])
+        return [SourceChunk(chunk_id=cid, index=0, start_char=0, end_char=len(cleaned), text=cleaned)], False
+
+    chunks: list[SourceChunk] = []
+    pos = 0
+    length = len(cleaned)
+    truncated = False
+
+    while pos < length:
+        if len(chunks) >= max_chunks:
+            truncated = True
+            break
+        end = min(pos + chunk_size, length)
+        if end < length:
+            # Prefer paragraph boundary, then sentence boundary, then space boundary
+            window = cleaned[pos:end]
+            para_cut = window.rfind("\n\n")
+            sent_cut = max(window.rfind(". "), window.rfind("? "), window.rfind("! "))
+            space_cut = window.rfind(" ")
+            if para_cut >= int(chunk_size * 0.5):
+                end = pos + para_cut + 2
+            elif sent_cut >= int(chunk_size * 0.5):
+                end = pos + sent_cut + 2
+            elif space_cut >= int(chunk_size * 0.6):
+                end = pos + space_cut + 1
+
+        segment = cleaned[pos:end].strip()
+        if segment:
+            cid = _stable_id("chk", source_id, str(len(chunks)), str(pos))
+            chunks.append(
+                SourceChunk(chunk_id=cid, index=len(chunks), start_char=pos, end_char=end, text=segment)
+            )
+        if end >= length:
+            break
+        next_pos = max(pos + 1, end - overlap)
+        pos = next_pos
+
+    return chunks, truncated
+
+
+# ---------------------------------------------------------------------------
+# 2. Normalization, Tokenization & Exact Excerpt Recoverability
+# ---------------------------------------------------------------------------
+
+
+def _norm_for_match(text: str) -> str:
+    # Normalize Persian/Arabic presentation variants (ye/ke) and collapse whitespace + lowercase
+    normalized = (text or "").replace("\u200c", " ").replace("ي", "ی").replace("ك", "ک")
+    return re.sub(r"\s+", " ", normalized.strip().lower())
+
+
+def content_tokens(text: str) -> set[str]:
+    norm = _norm_for_match(text)
+    words = re.findall(r"[^\W_]+", norm, flags=re.UNICODE)
+    return {w for w in words if len(w) >= 2 and w not in STOPWORDS}
+
+
+def has_negation(text: str) -> bool:
+    tokens = set(re.findall(r"[^\W_']+", _norm_for_match(text), flags=re.UNICODE))
+    return any(t in NEGATION_WORDS for t in tokens)
+
+
+def has_hedging(text: str) -> bool:
+    tokens = set(re.findall(r"[^\W_']+", _norm_for_match(text), flags=re.UNICODE))
+    return any(t in HEDGING_WORDS for t in tokens)
+
+
+def has_correlation(text: str) -> bool:
+    tokens = set(re.findall(r"[^\W_']+", _norm_for_match(text), flags=re.UNICODE))
+    return any(t in CORRELATION_TERMS for t in tokens)
+
+
+def has_causality(text: str) -> bool:
+    norm = _norm_for_match(text)
+    tokens = set(re.findall(r"[^\W_']+", norm, flags=re.UNICODE))
+    return any(t in CAUSAL_TERMS for t in tokens) or bool(CAUSAL_PHRASE_RE.search(norm))
+
+
+def has_conditional_scope(text: str) -> bool:
+    return bool(CONDITIONAL_PHRASE_RE.search(_norm_for_match(text)))
+
+
+def has_universal_scope(text: str) -> bool:
+    tokens = set(re.findall(r"[^\W_']+", _norm_for_match(text), flags=re.UNICODE))
+    return any(t in UNIVERSAL_TERMS for t in tokens)
+
+
+def has_numeric_bound_conflict(claim: str, evidence_text: str) -> bool:
+    c_up = bool(UPPER_BOUND_RE.search(claim or ""))
+    c_lo = bool(LOWER_BOUND_RE.search(claim or ""))
+    e_up = bool(UPPER_BOUND_RE.search(evidence_text or ""))
+    e_lo = bool(LOWER_BOUND_RE.search(evidence_text or ""))
+    return (c_lo and e_up and not e_lo) or (c_up and e_lo and not e_up)
+
+
+def match_excerpt_in_source(excerpt: str, source_text: str) -> tuple[ExcerptMatchStatus, str | None]:
+    """Classify excerpt recoverability without presenting approximate matches as exact quotes.
+
+    Returns `(match_status, location)` where `match_status` is one of:
+    - `exact`: verbatim case-sensitive substring match
+    - `normalized`: substring match after whitespace/case/Unicode-variant normalization
+    - `approximate`: high token overlap with matching polarity and numbers (NOT verbatim!)
+    - `unverified`: could not be recovered reliably from source text
+    """
+    ex_raw = (excerpt or "").strip()
+    src_raw = source_text or ""
+    if not ex_raw or not src_raw.strip():
+        return "unverified", None
+    raw_idx = src_raw.find(ex_raw)
+    if raw_idx >= 0:
+        return "exact", f"char:{raw_idx}-{raw_idx + len(ex_raw)}"
+
+    ex_norm = _norm_for_match(ex_raw)
+    src_norm = _norm_for_match(src_raw)
+    idx = src_norm.find(ex_norm)
+    if idx >= 0:
+        return "normalized", f"char:{idx}-{idx + len(ex_norm)}"
+
+    # Approximate match requires matching negation AND matching numbers/units so altered quotes fail!
+    ex_tokens = content_tokens(ex_raw)
+    if len(ex_tokens) >= 4:
+        ex_neg = has_negation(ex_raw)
+        ex_nums = set(extract_numbers_and_units(ex_raw))
+        sentences = re.split(r"(?<=[.!?])\s+", src_norm)
+        for s_idx, sent in enumerate(sentences):
+            s_tokens = content_tokens(sent)
+            if not s_tokens:
+                continue
+            if has_negation(sent) != ex_neg:
+                continue
+            if ex_nums and not ex_nums.issubset(set(extract_numbers_and_units(sent))):
+                continue
+            overlap_ratio = len(ex_tokens & s_tokens) / len(ex_tokens)
+            if overlap_ratio >= 0.90:
+                return "approximate", f"sentence:{s_idx}"
+    return "unverified", None
+
+
+def verify_excerpt_in_source(excerpt: str, source_text: str) -> tuple[bool, str | None]:
+    """Confirm excerpt is genuinely recoverable verbatim/normalized (NEVER approximate)."""
+    status, loc = match_excerpt_in_source(excerpt, source_text)
+    return status in {"exact", "normalized"}, loc
+
+
+# ---------------------------------------------------------------------------
+# 3. Numeric, Unit, Date & Version Extraction / Consistency
+# ---------------------------------------------------------------------------
+
+
+def extract_numbers_and_units(text: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for m in NUMBER_UNIT_RE.finditer(text or ""):
+        prefix = (m.group("prefix") or "").strip()
+        raw_val = m.group("val").replace(",", "")
+        unit = (m.group("unit") or "").lower()
+        if not unit and prefix:
+            unit = prefix
+        if unit in {"percent", "pct"}:
+            unit = "%"
+        elif unit in {"$", "usd"}:
+            unit = "usd"
+        elif unit in {"€", "eur"}:
+            unit = "eur"
+        elif unit in {"£", "gbp"}:
+            unit = "gbp"
+        elif unit in {"second", "seconds", "sec", "secs"}:
+            unit = "s"
+        elif unit in {"minute", "minutes", "min", "mins"}:
+            unit = "min"
+        elif unit in {"hour", "hours"}:
+            unit = "h"
+        elif unit in {"day", "days"}:
+            unit = "d"
+        elif unit in {"year", "years"}:
+            unit = "yr"
+        elif unit in {"byte", "bytes"}:
+            unit = "bytes"
+        elif unit == "times":
+            unit = "x"
+        out.append((raw_val, unit))
+    return out
+
+
+def extract_dates_and_years(text: str) -> list[str]:
+    found = list(dict.fromkeys([*ISO_DATE_RE.findall(text or ""), *YEAR_RE.findall(text or "")]))
+    return found
+
+
+def extract_versions(text: str) -> list[str]:
+    versions: list[str] = []
+    for m in VERSION_RE.finditer(text or ""):
+        v = m.group(1)
+        if v not in versions:
+            versions.append(v)
+    return versions
+
+
+def extract_entities(text: str) -> list[str]:
+    found: list[str] = []
+    for m in ENTITY_RE.finditer(text or ""):
+        ent = m.group(0).strip()
+        if ent.lower() not in STOPWORDS and ent not in found:
+            found.append(ent)
+    return found[:10]
+
+
+def check_numeric_and_temporal_consistency(
+    claim: str,
+    evidence_text: str,
+) -> tuple[bool, bool, list[str]]:
+    """Compare numbers/units, dates/years, and product versions in claim vs evidence."""
+    mismatches: list[str] = []
+    numeric_ok = True
+    temporal_ok = True
+
+    claim_years = set(YEAR_RE.findall(claim or ""))
+    ev_years = set(YEAR_RE.findall(evidence_text or ""))
+    claim_iso = set(ISO_DATE_RE.findall(claim or ""))
+    ev_iso = set(ISO_DATE_RE.findall(evidence_text or ""))
+    claim_vers = set(extract_versions(claim))
+    ev_vers = set(extract_versions(evidence_text))
+
+    # Version check (e.g., claim says version 4 / PostgreSQL 16 while evidence says version 5 / PostgreSQL 15)
+    if claim_vers:
+        missing_vers = claim_vers - ev_vers
+        if missing_vers and ev_vers:
+            temporal_ok = False
+            mismatches.append(
+                f"Version mismatch: claim cites {sorted(missing_vers)} but evidence cites {sorted(ev_vers)}."
+            )
+        elif missing_vers and not ev_vers:
+            temporal_ok = False
+            mismatches.append(f"Unverified version in claim: {sorted(missing_vers)}.")
+
+    # ISO date / year check
+    if claim_iso:
+        missing_iso = claim_iso - ev_iso
+        if missing_iso:
+            temporal_ok = False
+            mismatches.append(
+                f"Date mismatch: claim cites {sorted(missing_iso)} not matched in evidence ({sorted(ev_iso)})."
+            )
+    elif claim_years:
+        missing_years = claim_years - ev_years
+        if missing_years:
+            temporal_ok = False
+            mismatches.append(
+                f"Year mismatch: claim cites {sorted(missing_years)} not matched in evidence ({sorted(ev_years)})."
+            )
+
+    # Numeric + unit check (ignore pure year/version digits already checked)
+    ignored_nums = claim_years | {v.split(".")[0] for v in claim_vers} | claim_vers
+    claim_nums = [
+        (val, unit)
+        for val, unit in extract_numbers_and_units(claim)
+        if val not in ignored_nums or unit != ""
+    ]
+    ev_nums = extract_numbers_and_units(evidence_text)
+
+    if claim_nums:
+        ev_pairs = set(ev_nums)
+        ev_vals_by_unit: dict[str, set[str]] = {}
+        for v, u in ev_nums:
+            ev_vals_by_unit.setdefault(u, set()).add(v)
+        for c_val, c_unit in claim_nums:
+            if (c_val, c_unit) in ev_pairs:
+                continue
+            if c_unit and c_unit in ev_vals_by_unit and c_val not in ev_vals_by_unit[c_unit]:
+                numeric_ok = False
+                mismatches.append(
+                    f"Numeric/unit mismatch: claim states '{c_val}{c_unit}' but evidence states {sorted(ev_vals_by_unit[c_unit])}{c_unit}."
+                )
+            elif c_unit and c_val in {v for v, _ in ev_nums}:
+                other_units = sorted({u or "(unitless)" for v, u in ev_nums if v == c_val and u != c_unit})
+                numeric_ok = False
+                mismatches.append(
+                    f"Unit mismatch for value '{c_val}': claim uses '{c_unit}' but evidence uses {other_units}."
+                )
+            else:
+                numeric_ok = False
+                mismatches.append(f"Unsupported numeric value in claim: '{c_val}{c_unit}'.")
+
+    # Bound direction check (e.g. "at least 1000" vs "up to 100")
+    if has_numeric_bound_conflict(claim, evidence_text):
+        numeric_ok = False
+        mismatches.append("Numeric bound conflict between claim and evidence (e.g., upper vs lower bound).")
+
+    return numeric_ok, temporal_ok, mismatches
+
+
+# ---------------------------------------------------------------------------
+# 4. Contradiction Detection & Semantic Deduplication
+# ---------------------------------------------------------------------------
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def are_claims_contradictory(claim_a: str, claim_b: str) -> bool:
+    """Detect material conflict: shared topic with opposite polarity, bound, version, year, or numeric value."""
+    tok_a = content_tokens(claim_a)
+    tok_b = content_tokens(claim_b)
+    # Exclude pure numeric tokens when measuring shared topic so short numeric conflicts match
+    # (e.g. "The increase was 50%." vs "The increase was 10%.")
+    topic_a = {t for t in tok_a if not t.isdigit()}
+    topic_b = {t for t in tok_b if not t.isdigit()}
+    sim = max(_jaccard(tok_a, tok_b), _jaccard(topic_a, topic_b))
+    if sim < 0.40:
+        return False
+    if has_negation(claim_a) != has_negation(claim_b):
+        return True
+    if has_numeric_bound_conflict(claim_a, claim_b):
+        return True
+
+    # Same topic, conflicting value for the same unit
+    nums_a = {(v, u) for v, u in extract_numbers_and_units(claim_a) if u}
+    nums_b = {(v, u) for v, u in extract_numbers_and_units(claim_b) if u}
+    units_shared = {u for _, u in nums_a} & {u for _, u in nums_b}
+    for u in units_shared:
+        va = {v for v, unit in nums_a if unit == u}
+        vb = {v for v, unit in nums_b if unit == u}
+        if va and vb and va.isdisjoint(vb):
+            return True
+    return False
+
+
+def _same_qualifiers(claim_a: str, claim_b: str) -> bool:
+    """Ensure claims differing in polarity, dates, versions, numbers, units, scope, modality, causality, or entities are NEVER merged."""
+    if has_negation(claim_a) != has_negation(claim_b):
+        return False
+    if has_hedging(claim_a) != has_hedging(claim_b):
+        return False
+    if has_causality(claim_a) != has_causality(claim_b):
+        return False
+    if has_correlation(claim_a) != has_correlation(claim_b):
+        return False
+    if has_conditional_scope(claim_a) != has_conditional_scope(claim_b):
+        return False
+    if has_universal_scope(claim_a) != has_universal_scope(claim_b):
+        return False
+    if has_numeric_bound_conflict(claim_a, claim_b):
+        return False
+    if set(ISO_DATE_RE.findall(claim_a)) != set(ISO_DATE_RE.findall(claim_b)):
+        return False
+    if set(YEAR_RE.findall(claim_a)) != set(YEAR_RE.findall(claim_b)):
+        return False
+    if set(extract_versions(claim_a)) != set(extract_versions(claim_b)):
+        return False
+    if set(extract_numbers_and_units(claim_a)) != set(extract_numbers_and_units(claim_b)):
+        return False
+    # Different proper-noun entities (e.g. Europe vs Asia, PostgreSQL vs MySQL) MUST NOT merge
+    ent_a = {e.lower() for e in extract_entities(claim_a)}
+    ent_b = {e.lower() for e in extract_entities(claim_b)}
+    return ent_a == ent_b
+
+
+def deduplicate_findings(
+    findings: Sequence[dict[str, Any]],
+    *,
+    similarity_threshold: float = 0.68,
+) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Deduplicate exact & paraphrased findings while preserving independent source refs & contradictions.
+
+    Returns `(deduped_findings, removed_count, contradiction_descriptions)`.
+    """
+    deduped: list[dict[str, Any]] = []
+    removed = 0
+    contradictions: list[str] = []
+    seen_contradiction_pairs: set[tuple[str, str]] = set()
+
+    for raw in findings:
+        item = dict(raw)
+        claim = str(item.get("claim", "")).strip()
+        if not claim:
+            continue
+        src_url = str(item.get("source_url", "")).strip()
+        src_id = str(item.get("source_id", "")).strip()
+        ev_ids = list(item.get("evidence_ids") or [])
+        item.setdefault("supporting_source_urls", [src_url] if src_url else [])
+        item.setdefault("supporting_source_ids", [src_id] if src_id else [])
+        item.setdefault("evidence_ids", ev_ids)
+
+        merged = False
+        claim_toks = content_tokens(claim)
+        for existing in deduped:
+            ex_claim = str(existing.get("claim", ""))
+            # Detect contradiction FIRST — NEVER merge contradictory claims!
+            if are_claims_contradictory(claim, ex_claim):
+                existing["contradicts_other"] = True
+                item["contradicts_other"] = True
+                pair_key = tuple(sorted([ex_claim[:80], claim[:80]]))
+                if pair_key not in seen_contradiction_pairs:
+                    seen_contradiction_pairs.add((pair_key[0], pair_key[1]))
+                    contradictions.append(
+                        f"Conflict between [{existing.get('source_url')}] '{ex_claim}' "
+                        f"and [{src_url}] '{claim}'."
+                    )
+                continue
+
+            exact = claim.lower() == ex_claim.lower()
+            sim = _jaccard(claim_toks, content_tokens(ex_claim))
+            if (exact or sim >= similarity_threshold) and _same_qualifiers(claim, ex_claim):
+                # Merge independent source references without losing provenance!
+                if src_url and src_url not in existing["supporting_source_urls"]:
+                    existing["supporting_source_urls"].append(src_url)
+                if src_id and src_id not in existing["supporting_source_ids"]:
+                    existing["supporting_source_ids"].append(src_id)
+                for eid in ev_ids:
+                    if eid not in existing["evidence_ids"]:
+                        existing["evidence_ids"].append(eid)
+                removed += 1
+                merged = True
+                break
+
+        if not merged:
+            deduped.append(item)
+
+    return deduped, removed, contradictions
+
+
+# ---------------------------------------------------------------------------
+# 5. Claim Decomposition & Dedicated Claim Verification
+# ---------------------------------------------------------------------------
+
+
+def decompose_claim(claim: str) -> list[str]:
+    """Split compound claims into independently verifiable factual clauses."""
+    text = re.sub(r"\s+", " ", (claim or "").strip())
+    if not text:
+        return []
+    # Split on clear multi-clause markers
+    parts = re.split(
+        r"\s*(?:;\s+|,\s+(?:while|whereas|but|however|and\s+also)\s+|\s+and\s+(?=[A-Z0-9]))",
+        text,
+        flags=re.IGNORECASE,
+    )
+    clauses = [p.strip(" ,.;") for p in parts if len(p.strip(" ,.;")) >= 6]
+    return clauses if clauses else [text]
+
+
+def _clause_supported_by_text(clause: str, evidence_text: str) -> tuple[bool, bool, bool, list[str]]:
+    """Evaluate one clause against one evidence text.
+
+    Returns `(topic_matched, numeric_ok, temporal_ok, mismatches)`.
+    """
+    c_toks = content_tokens(clause)
+    e_toks = content_tokens(evidence_text)
+    if not c_toks or not e_toks:
+        return False, True, True, []
+
+    overlap = len(c_toks & e_toks) / len(c_toks)
+    num_ok, temp_ok, mismatches = check_numeric_and_temporal_consistency(clause, evidence_text)
+    polarity_match = has_negation(clause) == has_negation(evidence_text)
+    topic_matched = overlap >= 0.50 and polarity_match
+    return topic_matched, num_ok, temp_ok, mismatches
+
+
+def verify_claim_against_evidence(
+    *,
+    claim_id: str,
+    claim: str,
+    evidence_items: Sequence[dict[str, Any]],
+    cited_source_url: str = "",
+) -> VerificationResult:
+    """Verify a factual claim (decomposed into clauses) strictly against collected evidence."""
+    usable = [
+        ev for ev in evidence_items if str(ev.get("exact_excerpt") or ev.get("statement") or "").strip()
+    ]
+    if not usable:
+        return VerificationResult(
+            claim_id=claim_id,
+            original_claim=claim,
+            verification_status="unverifiable",
+            missing_evidence="No usable extracted source evidence is available.",
+            numeric_consistency=True,
+            temporal_consistency=True,
+            rationale="Cannot verify claim because no readable source evidence was collected.",
+        )
+
+    clauses = decompose_claim(claim)
+    supporting_ids: set[str] = set()
+    contradicting_ids: set[str] = set()
+    clause_results: list[DecomposedClauseResult] = []
+    all_num_ok = True
+    all_temp_ok = True
+
+    # Prefer cited source items for support, but scan ALL items for contradictions.
+    # NEVER silently fall back to unrelated sources when an explicit cited_source_url has no evidence!
+    missing_cited_source = False
+    if cited_source_url:
+        cited_items = [
+            ev
+            for ev in usable
+            if cited_source_url in {
+                str(ev.get("source_url", "")),
+                str(ev.get("final_url", "")),
+                str(ev.get("canonical_url", "")),
+            }
+        ]
+        if not cited_items:
+            missing_cited_source = True
+    else:
+        cited_items = usable
+
+    for clause in clauses:
+        matched_ids: list[str] = []
+        clause_mismatches: list[str] = []
+        clause_contradicted = False
+        clause_num_ok = True
+        clause_temp_ok = True
+        clause_overstated = False
+        clause_overstatement_notes: list[str] = []
+
+        # Check all evidence for contradictions first
+        for ev in usable:
+            ev_id = str(ev.get("evidence_id") or "")
+            ev_text = f"{ev.get('statement', '')} {ev.get('exact_excerpt', '')}".strip()
+            if are_claims_contradictory(clause, ev_text):
+                clause_contradicted = True
+                c_num_ok, c_temp_ok, c_mm = check_numeric_and_temporal_consistency(clause, ev_text)
+                if not c_num_ok:
+                    clause_num_ok = False
+                    clause_mismatches.extend(c_mm)
+                if not c_temp_ok:
+                    clause_temp_ok = False
+                    clause_mismatches.extend(c_mm)
+                if ev_id:
+                    contradicting_ids.add(ev_id)
+
+        # Check cited evidence for direct support AND semantic overstatement guards
+        for ev in cited_items:
+            ev_id = str(ev.get("evidence_id") or "")
+            ev_text = f"{ev.get('statement', '')} {ev.get('exact_excerpt', '')}".strip()
+            matched, num_ok, temp_ok, mm = _clause_supported_by_text(clause, ev_text)
+            if not num_ok:
+                clause_num_ok = False
+                clause_mismatches.extend(mm)
+            if not temp_ok:
+                clause_temp_ok = False
+                clause_mismatches.extend(mm)
+
+            # Fail closed on semantic overstatement (hedging dropped, correlation->causation, conditional->universal)
+            c_toks = content_tokens(clause)
+            e_toks = content_tokens(ev_text)
+            shared_topic = bool(c_toks and e_toks and (len(c_toks & e_toks) / min(len(c_toks), len(e_toks))) >= 0.40)
+            if shared_topic:
+                if has_hedging(ev_text) and not has_hedging(clause):
+                    clause_overstated = True
+                    clause_overstatement_notes.append(
+                        "Evidence is hedged/tentative while claim asserts certainty."
+                    )
+                if has_causality(clause) and has_correlation(ev_text) and not has_causality(ev_text):
+                    clause_overstated = True
+                    clause_overstatement_notes.append(
+                        "Evidence states correlation/association while claim asserts causation."
+                    )
+                if has_conditional_scope(ev_text) and (
+                    has_universal_scope(clause) or not has_conditional_scope(clause)
+                ):
+                    clause_overstated = True
+                    clause_overstatement_notes.append(
+                        "Evidence carries a conditional restriction omitted or universalized by claim."
+                    )
+
+            if (
+                matched
+                and num_ok
+                and temp_ok
+                and not clause_overstated
+                and ev.get("excerpt_verified", True)
+                and ev_id
+            ):
+                matched_ids.append(ev_id)
+                supporting_ids.add(ev_id)
+
+        if matched_ids and not clause_contradicted and not clause_overstated:
+            c_status: VerificationStatus = "supported"
+        elif clause_contradicted:
+            if not clause_num_ok:
+                all_num_ok = False
+            if not clause_temp_ok:
+                all_temp_ok = False
+            c_status = "contradicted"
+        elif clause_overstated:
+            clause_mismatches.extend(clause_overstatement_notes)
+            # Conditional-omitted / universalized claim fails closed as unsupported;
+            # hedging/causation overstatement fails closed as unverifiable (never supported!)
+            c_status = (
+                "unsupported"
+                if any("conditional restriction" in n for n in clause_overstatement_notes)
+                else "unverifiable"
+            )
+        elif (not clause_num_ok) or (not clause_temp_ok):
+            if not clause_num_ok:
+                all_num_ok = False
+            if not clause_temp_ok:
+                all_temp_ok = False
+            c_status = "unsupported"
+        else:
+            c_status = "unsupported"
+
+        clause_results.append(
+            DecomposedClauseResult(
+                clause=clause,
+                status=c_status,
+                matched_evidence_ids=matched_ids,
+                mismatches=list(dict.fromkeys(clause_mismatches)),
+            )
+        )
+
+    statuses = [c.status for c in clause_results]
+    supported_count = sum(1 for s in statuses if s == "supported")
+    contradicted_count = sum(1 for s in statuses if s == "contradicted")
+    unverifiable_count = sum(1 for s in statuses if s == "unverifiable")
+
+    final_status: VerificationStatus
+    missing: str | None = None
+    if contradicted_count > 0:
+        final_status = "contradicted"
+        missing = "Conflicting source evidence detected."
+    elif missing_cited_source:
+        final_status = "unsupported"
+        missing = f"Cited source URL '{cited_source_url}' has no matching extracted evidence items."
+    elif supported_count == len(statuses):
+        final_status = "supported"
+    elif supported_count > 0:
+        final_status = "partially_supported"
+        missing_clauses = [c.clause for c in clause_results if c.status != "supported"]
+        missing = f"Unsupported/unverified clause(s): {'; '.join(missing_clauses)}"
+    elif unverifiable_count > 0:
+        final_status = "unverifiable"
+        missing = "; ".join(
+            dict.fromkeys(m for c in clause_results for m in c.mismatches)
+        ) or "Claim overstates hedged or correlational evidence and cannot be verified as stated."
+    else:
+        final_status = "unsupported"
+        missing = "Cited evidence does not support the claim wording, figures, or version/date."
+
+    rationale = (
+        f"Verified {supported_count}/{len(statuses)} clause(s) against {len(cited_items)} cited evidence item(s); "
+        f"contradictions={len(contradicting_ids)}, numeric_ok={all_num_ok}, temporal_ok={all_temp_ok}."
+    )
+    return VerificationResult(
+        claim_id=claim_id,
+        original_claim=claim,
+        decomposed_claims=clause_results,
+        verification_status=final_status,
+        supporting_evidence_ids=sorted(supporting_ids),
+        contradicting_evidence_ids=sorted(contradicting_ids),
+        missing_evidence=missing,
+        numeric_consistency=all_num_ok,
+        temporal_consistency=all_temp_ok,
+        rationale=rationale,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Deterministic Confidence Calibration
+# ---------------------------------------------------------------------------
+
+
+def classify_confidence(score: float) -> ConfidenceLevel:
+    """Exact approved classification thresholds."""
+    if score >= 0.80:
+        return "high"
+    if score >= 0.55:
+        return "medium"
+    if score >= 0.30:
+        return "low"
+    return "insufficient"
+
+
+def calibrate_confidence(
+    *,
+    findings: Sequence[dict[str, Any]],
+    verification_results: Sequence[VerificationResult],
+    sources: Sequence[dict[str, Any]],
+    subquestions_count: int = 0,
+    unanswered_subquestions: int = 0,
+    contradictions_count: int = 0,
+    extraction_failures_count: int = 0,
+    truncated_sources_count: int = 0,
+    requires_freshness: bool = False,
+) -> ConfidenceBreakdown:
+    """Compute a strictly deterministic, explainable confidence score & level.
+
+    Uses zero randomness, zero current clock, and zero opaque LLM numeric overrides.
+    """
+    total_claims = len(verification_results)
+    if total_claims == 0 and not findings:
+        return ConfidenceBreakdown(
+            score=0.10,
+            level="insufficient",
+            components={"base_support": 0.0, "source_corroboration": 0.0, "source_quality": 0.0},
+            penalties={"no_evidence": 0.90},
+            independent_domains=0,
+            explanation="Insufficient: no verified findings or usable source evidence collected.",
+        )
+
+    supported = sum(1 for v in verification_results if v.verification_status == "supported")
+    partial = sum(1 for v in verification_results if v.verification_status == "partially_supported")
+    unsupported = sum(1 for v in verification_results if v.verification_status == "unsupported")
+    contradicted = sum(1 for v in verification_results if v.verification_status == "contradicted")
+    unverifiable = sum(1 for v in verification_results if v.verification_status == "unverifiable")
+
+    # Count unique independent domains across supporting sources (NOT raw page count)
+    domains: set[str] = set()
+    for f in findings:
+        urls = list(f.get("supporting_source_urls") or [])
+        if f.get("source_url"):
+            urls.append(str(f["source_url"]))
+        for u in urls:
+            d = extract_domain(str(u))
+            if d:
+                domains.add(d)
+    independent_domains = len(domains)
+
+    # Components
+    denom = max(1, total_claims)
+    support_ratio = (supported * 1.0 + partial * 0.5) / denom
+    base_support = round(support_ratio * 0.60, 4)
+
+    corroboration = round(min(independent_domains, 3) / 3 * 0.25, 4)
+    avg_quality = (
+        sum(float(s.get("quality_score", 0.4)) for s in sources) / len(sources) if sources else 0.3
+    )
+    quality_comp = round(min(1.0, max(0.0, avg_quality)) * 0.15, 4)
+
+    raw_score = base_support + corroboration + quality_comp
+
+    # Mandatory penalties
+    penalties: dict[str, float] = {}
+    if independent_domains <= 1:
+        penalties["single_source"] = 0.18
+    if contradicted > 0 or contradictions_count > 0:
+        penalties["contradictions"] = round(min(0.40, 0.22 * max(contradicted, 1)), 4)
+    if unsupported > 0:
+        penalties["unsupported_claims"] = round(min(0.35, 0.12 * unsupported), 4)
+    if partial > 0:
+        penalties["partial_support"] = round(min(0.25, 0.08 * partial), 4)
+    if unverifiable > 0:
+        penalties["unverifiable_claims"] = round(min(0.30, 0.12 * unverifiable), 4)
+
+    num_temp_failures = sum(
+        1 for v in verification_results if (not v.numeric_consistency) or (not v.temporal_consistency)
+    )
+    if num_temp_failures > 0:
+        penalties["numeric_or_temporal_mismatch"] = round(min(0.35, 0.15 * num_temp_failures), 4)
+
+    if subquestions_count > 0 and unanswered_subquestions > 0:
+        ratio = min(1.0, unanswered_subquestions / subquestions_count)
+        penalties["unanswered_subquestions"] = round(0.15 * ratio, 4)
+
+    if extraction_failures_count > 0 or truncated_sources_count > 0:
+        penalties["incomplete_extraction"] = 0.08
+
+    if requires_freshness and not any(s.get("published_date") for s in sources):
+        penalties["missing_publication_dates"] = 0.05
+
+    score = max(0.0, min(1.0, raw_score - sum(penalties.values())))
+
+    # Hard safety caps so unsupported/contradicted/single-source research can NEVER be HIGH
+    if supported == 0 and partial == 0:
+        score = min(score, 0.25)
+    elif contradicted > 0 or contradictions_count > 0:
+        score = min(score, 0.64)
+    elif independent_domains <= 1:
+        score = min(score, 0.74)
+    elif unsupported > 0 or partial > 0:
+        score = min(score, 0.78)
+
+    score = round(score, 2)
+    level = classify_confidence(score)
+    explanation = (
+        f"{level.upper()} ({score:.2f}): support={supported}/{denom} full, {partial} partial, "
+        f"{unsupported} unsupported, {contradicted} contradicted across {independent_domains} independent domain(s)."
+    )
+    return ConfidenceBreakdown(
+        score=score,
+        level=level,
+        components={
+            "base_support": base_support,
+            "source_corroboration": corroboration,
+            "source_quality": quality_comp,
+        },
+        penalties=penalties,
+        independent_domains=independent_domains,
+        total_claims=total_claims,
+        supported_claims=supported,
+        partial_claims=partial,
+        unsupported_claims=unsupported,
+        contradicted_claims=contradicted,
+        unverifiable_claims=unverifiable,
+        explanation=explanation,
+    )

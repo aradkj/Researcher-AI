@@ -1,0 +1,325 @@
+export type HealthStatus = "healthy" | "degraded" | "unhealthy" | "unconfigured";
+
+export interface ComponentHealth {
+  status: HealthStatus;
+  message: string | null;
+  latency_ms: number | null;
+  details: Record<string, unknown>;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface ExecutionEvent {
+  id: string;
+  task_id: string | null;
+  agent_id: string | null;
+  event_type: string;
+  stage: string;
+  severity: "info" | "warning" | "error" | "debug" | string;
+  message: string;
+  payload_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ReportSummary {
+  id: string;
+  task_id: string;
+  title: string;
+  question: string;
+  executive_summary: string;
+  confidence_level: string;
+  confidence_score: number;
+  sources_count: number;
+  findings_count: number;
+  generated_at: string;
+}
+
+export interface ReportDetail extends ReportSummary {
+  methodology: string;
+  markdown_content: string;
+  html_content: string;
+  report_json: Record<string, unknown>;
+  markdown_path: string | null;
+  html_path: string | null;
+  json_path: string | null;
+}
+
+export interface DashboardOverview {
+  system_status: "healthy" | "degraded" | "unhealthy";
+  backend_health: ComponentHealth;
+  database_health: ComponentHealth;
+  ollama_health: ComponentHealth;
+  search_health: ComponentHealth;
+  active_model: string;
+  available_models_count: number;
+  total_tasks: number;
+  pending_tasks: number;
+  queued_tasks?: number;
+  running_tasks: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  cancelled_tasks: number;
+  total_reports: number;
+  total_sources: number;
+  recent_activity: ExecutionEvent[];
+  recent_reports: ReportSummary[];
+  task_status_series: Array<{ status: string; count: number }>;
+}
+
+export interface AgentConfiguration {
+  id: string;
+  config_version: number;
+  is_active: boolean;
+  system_prompt: string;
+  max_iterations: number;
+  max_subquestions: number;
+  max_searches: number;
+  max_sources: number;
+  temperature: string;
+  parameters_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AgentRecord {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  agent_type: string;
+  status: string;
+  enabled: boolean;
+  default_model: string;
+  version: string;
+  created_at: string;
+  updated_at: string;
+  active_configuration: AgentConfiguration | null;
+}
+
+export interface TaskExecution {
+  id: string;
+  attempt_number: number;
+  status: string;
+  stage_reached: string;
+  model_used: string;
+  search_provider_used: string;
+  searches_executed: number;
+  sources_collected: number;
+  findings_extracted: number;
+  duration_ms: number | null;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface ResearchSession {
+  id: string;
+  thread_id: string;
+  current_node: string;
+  subquestions_json: string[];
+  research_plan_json: Record<string, unknown>;
+  gaps_json: string[];
+  contradictions_json: string[];
+  iteration_count: number;
+}
+
+export interface SourceRecord {
+  id: string;
+  task_id: string;
+  title: string;
+  url: string;
+  domain: string;
+  provider: string;
+  query_used: string;
+  snippet: string;
+  evidence_summary: string;
+  quality_score: number;
+  status: string;
+  http_status: number | null;
+  error_reason: string | null;
+  retrieved_at: string;
+}
+
+export interface FindingRecord {
+  id: string;
+  task_id: string;
+  source_id: string | null;
+  subquestion: string;
+  claim: string;
+  evidence_excerpt: string;
+  claim_type: string;
+  confidence: number;
+  contradicts_other: boolean;
+}
+
+export interface ResearchTaskSummary {
+  id: string;
+  agent_id: string | null;
+  title: string;
+  question: string;
+  status: string;
+  current_stage: string;
+  progress: number;
+  model_name: string;
+  search_provider: string;
+  research_depth: string;
+  max_iterations: number;
+  max_searches: number;
+  max_sources: number;
+  iterations_completed: number;
+  error_message: string | null;
+  cancel_requested: boolean;
+  started_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchTaskDetail extends ResearchTaskSummary {
+  normalized_question: string;
+  objective: string;
+  metadata_json: Record<string, unknown>;
+  executions: TaskExecution[];
+  sessions: ResearchSession[];
+  sources: SourceRecord[];
+  findings: FindingRecord[];
+  reports: ReportSummary[];
+}
+
+export interface CreateTaskPayload {
+  title?: string;
+  question: string;
+  model_name?: string;
+  search_provider?: "duckduckgo" | "tavily" | "brave" | "none";
+  research_depth?: "quick" | "standard" | "deep";
+  max_iterations?: number;
+  max_searches?: number;
+  max_sources?: number;
+  auto_start?: boolean;
+}
+
+export interface ModelInfo {
+  name: string;
+  provider: string;
+  family: string;
+  parameter_size: string;
+  quantization: string;
+  size_bytes: number | null;
+  is_available: boolean;
+  is_default: boolean;
+  num_ctx: number;
+  last_verified_at: string | null;
+  metadata_json: Record<string, unknown>;
+}
+
+export interface RunningModelInfo {
+  name: string;
+  model: string;
+  size_bytes: number | null;
+  size_vram_bytes: number | null;
+  context_length: number | null;
+  expires_at: string | null;
+  parameter_size: string | null;
+  quantization: string | null;
+}
+
+export interface ModelsStatus {
+  ollama_connected: boolean;
+  ollama_base_url: string;
+  active_model: string;
+  error: string | null;
+  models: ModelInfo[];
+  running_models: RunningModelInfo[];
+}
+
+export interface CheckpointStatus {
+  resumable: boolean;
+  reason: string;
+  thread_id: string | null;
+  checkpoint_id: string | null;
+  current_stage: string | null;
+}
+
+export type MemoryCategory =
+  | "research_fact"
+  | "user_context"
+  | "research_preference"
+  | "project_context"
+  | "temporary_context"
+  | "system_summary";
+
+export type MemoryProvenance = "user" | "research_task" | "system";
+export type MemoryStatus = "active" | "archived";
+
+export interface MemoryRecord {
+  id: string;
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  provenance: MemoryProvenance;
+  source_ref: string;
+  task_id: string | null;
+  importance: number;
+  status: MemoryStatus;
+  expires_at: string | null;
+  last_accessed_at: string | null;
+  metadata_json: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateMemoryPayload {
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  provenance?: MemoryProvenance;
+  source_ref?: string;
+  task_id?: string | null;
+  importance?: number;
+  expires_at?: string | null;
+}
+
+export interface UpdateMemoryPayload {
+  category?: MemoryCategory;
+  title?: string;
+  content?: string;
+  source_ref?: string;
+  importance?: number;
+  expires_at?: string | null;
+}
+
+export interface ModelTestResult {
+  success: boolean;
+  model_name: string;
+  response_text: string | null;
+  latency_ms: number;
+  error: string | null;
+}
+
+export interface SettingsData {
+  ollama_base_url: string;
+  ollama_default_model: string;
+  ollama_request_timeout_seconds: number;
+  ollama_num_ctx: number;
+  search_provider: "duckduckgo" | "tavily" | "brave" | "none";
+  search_timeout_seconds: number;
+  search_max_results_per_query: number;
+  tavily_configured: boolean;
+  brave_configured: boolean;
+  default_research_depth: "quick" | "standard" | "deep";
+  max_research_iterations: number;
+  max_subquestions: number;
+  max_searches_per_task: number;
+  max_sources_per_task: number;
+  task_execution_timeout_seconds: number;
+  max_concurrent_research_tasks?: number;
+  max_concurrent_outbound_fetches?: number;
+  log_level: "DEBUG" | "INFO" | "WARNING" | "ERROR";
+  log_format: string;
+  cors_origins: string[];
+  backend_bind: string;
+}

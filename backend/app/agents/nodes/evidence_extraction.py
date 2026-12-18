@@ -1,0 +1,297 @@
+"""Per-source chunked evidence extraction node with provenance and semantic deduplication."""
+
+from __future__ import annotations
+
+import contextlib
+from typing import Any
+
+from pydantic import ValidationError
+
+from app.agents.nodes.common import (
+    ExtractionOutput,
+    ResearchGraphDeps,
+    call_llm_json,
+    normalize_whitespace,
+    notify,
+    should_abort,
+    stable_id,
+    utc_iso,
+)
+from app.agents.prompts.templates import build_evidence_extraction_prompt, wrap_untrusted_sources
+from app.agents.research_quality import (
+    chunk_source_text,
+    deduplicate_findings,
+    extract_dates_and_years,
+    extract_entities,
+    extract_numbers_and_units,
+    match_excerpt_in_source,
+)
+from app.agents.state import CollectedSource, EvidenceItem, ExtractedFinding, ResearchGraphState
+from app.core.security import canonicalize_url
+
+
+def make_evidence_extraction_node(deps: ResearchGraphDeps):
+    async def evidence_extraction_node(state: ResearchGraphState) -> dict[str, Any]:
+        if should_abort(state, deps):
+            return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+
+        sources: list[CollectedSource] = [dict(s) for s in state.get("sources", [])]  # type: ignore[misc]
+        usable = [
+            s
+            for s in sources
+            if s.get("status") != "blocked" and (s.get("extracted_content") or s.get("snippet"))
+        ]
+        if not usable:
+            ev = await notify(
+                deps,
+                "evidence_extraction",
+                "warning",
+                "No readable sources available for evidence extraction.",
+                64,
+            )
+            return {
+                "sources": sources,
+                "current_stage": "evidence_extraction",
+                "progress": 64,
+                "stage_history": [*state.get("stage_history", []), "evidence_extraction"],
+                "events": [*state.get("events", []), ev],
+            }
+
+        existing_findings: list[ExtractedFinding] = list(state.get("findings", []))
+        existing_evidence: list[EvidenceItem] = list(state.get("evidence_items", []))
+        seen_evidence_ids = {str(e.get("evidence_id", "")) for e in existing_evidence if e.get("evidence_id")}
+        extraction_failures: list[str] = list(state.get("extraction_failures", []))
+        truncated_count = int(state.get("truncated_sources_count", 0))
+        events_out = list(state.get("events", []))
+        added_findings_total = 0
+
+        # Process each usable source INDEPENDENTLY so unrelated texts are never merged before provenance
+        for source in usable[:10]:
+            if should_abort(state, deps):
+                return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+
+            src_url = str(source.get("final_url") or source.get("url") or "").strip()
+            canon_url = str(source.get("canonical_url") or src_url)
+            src_id = str(source.get("source_id") or stable_id("src", canon_url))
+            source["source_id"] = src_id
+            raw_text = str(source.get("extracted_content") or source.get("snippet") or "").strip()
+
+            if not raw_text:
+                source["extraction_status"] = "empty"
+                source["chunks_count"] = 0
+                source["truncated"] = False
+                continue
+
+            chunks, was_truncated = chunk_source_text(
+                src_id,
+                raw_text,
+                chunk_size=deps.chunk_size,
+                overlap=deps.chunk_overlap,
+                max_chunks=deps.max_chunks_per_source,
+            )
+            source["chunks_count"] = len(chunks)
+            source["truncated"] = was_truncated
+            if was_truncated:
+                truncated_count += 1
+
+            combined_chunk_text = "\n\n---\n\n".join(c.text for c in chunks)
+            single_source_payload: dict[str, Any] = {
+                "title": source.get("title", src_url),
+                "url": source.get("url") or src_url,
+                "published_date": source.get("published_date"),
+                "author": source.get("author"),
+                "extracted_content": combined_chunk_text,
+            }
+            sources_block, _nonce = wrap_untrusted_sources(
+                [single_source_payload],
+                max_content_chars=max(len(combined_chunk_text), deps.chunk_size),
+            )
+            prompt = build_evidence_extraction_prompt(
+                state["normalized_question"],
+                state.get("subquestions", []),
+                sources_block,
+            )
+
+            try:
+                raw_data = await call_llm_json(deps, state["model_name"], prompt)
+            except Exception as exc:
+                source["extraction_status"] = "failed"
+                extraction_failures.append(f"Extraction failed for {src_url}: {exc}")
+                continue
+
+            try:
+                validated = ExtractionOutput.model_validate(raw_data)
+            except ValidationError as exc:
+                source["extraction_status"] = "failed"
+                extraction_failures.append(
+                    f"Schema validation rejected extraction for {src_url} ({exc.error_count()} issue(s))."
+                )
+                warn_ev = await notify(
+                    deps,
+                    "evidence_extraction",
+                    "warning",
+                    f"Rejected malformed or unexpected fields in LLM extraction output: {exc.error_count()} issue(s).",
+                    64,
+                    {"source_url": src_url},
+                )
+                events_out.append(warn_ev)
+                continue
+
+            valid_urls: set[str] = set()
+            for candidate in (source.get("url"), source.get("final_url"), source.get("canonical_url")):
+                if candidate:
+                    valid_urls.add(str(candidate))
+                    with contextlib.suppress(Exception):
+                        valid_urls.add(canonicalize_url(str(candidate)))
+
+            extracted_for_source = 0
+            for raw_f in validated.findings:
+                cited = raw_f.source_url.strip()
+                cited_ok = cited in valid_urls
+                if not cited_ok:
+                    with contextlib.suppress(Exception):
+                        cited_ok = canonicalize_url(cited) in valid_urls
+                claim = normalize_whitespace(raw_f.claim)
+                # Strictly prevent fabricated or cross-source misattributed citations
+                if not claim or not cited_ok:
+                    continue
+
+                excerpt = raw_f.evidence_excerpt.strip()[:600]
+                match_type, excerpt_loc = match_excerpt_in_source(excerpt, raw_text)
+                matched_chunk_id: str | None = chunks[0].chunk_id if chunks else None
+                if excerpt:
+                    for chk in chunks:
+                        chk_type, chk_loc = match_excerpt_in_source(excerpt, chk.text)
+                        if chk_type in {"exact", "normalized"}:
+                            matched_chunk_id = chk.chunk_id
+                            match_type = chk_type
+                            excerpt_loc = chk_loc
+                            break
+                # Only exact/normalized substring matches count as verified excerpts (NEVER approximate!)
+                excerpt_verified = match_type in {"exact", "normalized"}
+
+                ev_id = stable_id("ev", src_id, matched_chunk_id or "0", claim.lower()[:120])
+                numbers_fmt = [f"{v}{u}" for v, u in extract_numbers_and_units(f"{claim} {excerpt}")]
+                dates_found = extract_dates_and_years(f"{claim} {excerpt}")
+                entities_found = extract_entities(f"{claim} {excerpt}")
+
+                if ev_id not in seen_evidence_ids:
+                    seen_evidence_ids.add(ev_id)
+                    existing_evidence.append(
+                        EvidenceItem(
+                            evidence_id=ev_id,
+                            source_id=src_id,
+                            source_url=src_url,
+                            canonical_url=canon_url,
+                            final_url=str(source.get("final_url") or src_url),
+                            source_title=str(source.get("title", src_url)),
+                            published_date=source.get("published_date"),
+                            author=source.get("author"),
+                            chunk_id=matched_chunk_id or "",
+                            statement=claim,
+                            exact_excerpt=excerpt,
+                            excerpt_verified=excerpt_verified,
+                            excerpt_match_type=match_type,
+                            excerpt_location=excerpt_loc,
+                            directness="direct" if excerpt_verified else ("contextual" if match_type == "approximate" else "indirect"),
+                            entities=entities_found,
+                            dates=dates_found,
+                            numbers=numbers_fmt,
+                            uncertainty=None if excerpt_verified else "Excerpt could not be matched verbatim in source.",
+                            query_used=str(source.get("query_used", "")),
+                            extraction_method="per_source_chunked_llm_v1",
+                            extraction_status="truncated" if was_truncated else "completed",
+                            extracted_at=utc_iso(),
+                        )
+                    )
+
+                claim_type = raw_f.claim_type.lower()
+                if claim_type not in {"fact", "assumption", "estimate", "opinion"}:
+                    claim_type = "fact"
+                conf = max(0.0, min(1.0, float(raw_f.confidence)))
+                finding_id = stable_id("fnd", src_id, claim.lower()[:120])
+                existing_findings.append(
+                    ExtractedFinding(
+                        finding_id=finding_id,
+                        subquestion=raw_f.subquestion,
+                        claim=claim,
+                        evidence_excerpt=excerpt,
+                        source_url=src_url,
+                        source_id=src_id,
+                        canonical_url=canon_url,
+                        source_title=str(source.get("title", src_url)),
+                        supporting_source_urls=[src_url],
+                        supporting_source_ids=[src_id],
+                        evidence_ids=[ev_id],
+                        chunk_id=matched_chunk_id,
+                        claim_type=claim_type,
+                        confidence=round(conf, 2),
+                        contradicts_other=False,
+                        verification_status="unverifiable",
+                        verification_rationale="Pending claim verification.",
+                        excerpt_verified=excerpt_verified,
+                        excerpt_match_type=match_type,
+                    )
+                )
+                extracted_for_source += 1
+                added_findings_total += 1
+
+            # Attach summary strictly for this source
+            summaries = validated.source_summaries
+            for key_u in (source.get("url", ""), src_url, canon_url):
+                if key_u and key_u in summaries and summaries[key_u].strip():
+                    source["evidence_summary"] = summaries[key_u].strip()[:500]
+                    break
+
+            if was_truncated:
+                source["extraction_status"] = "truncated"
+            elif extracted_for_source > 0:
+                source["extraction_status"] = "completed"
+            else:
+                source["extraction_status"] = "partial"
+
+        # Semantic deduplication preserving independent corroboration & NEVER merging contradictions
+        deduped_raw, removed_now, det_contradictions = deduplicate_findings(
+            [dict(f) for f in existing_findings]
+        )
+        deduped_findings: list[ExtractedFinding] = [ExtractedFinding(**d) for d in deduped_raw]  # type: ignore[typeddict-item]
+        total_removed = int(state.get("duplicate_findings_removed", 0)) + removed_now
+        merged_contradictions = list(state.get("contradictions", []))
+        for c in det_contradictions:
+            if c not in merged_contradictions:
+                merged_contradictions.append(c)
+
+        ev = await notify(
+            deps,
+            "evidence_extraction",
+            "info",
+            (
+                f"Extracted {added_findings_total} per-source finding(s) across {len(usable[:10])} source(s) "
+                f"({len(deduped_findings)} unique, {removed_now} duplicate(s) merged, "
+                f"{len(det_contradictions)} conflict(s) preserved)."
+            ),
+            64,
+            {
+                "findings_added": added_findings_total,
+                "total_findings": len(deduped_findings),
+                "duplicates_removed": removed_now,
+                "truncated_sources": truncated_count,
+                "evidence_items": len(existing_evidence),
+            },
+        )
+        events_out.append(ev)
+        return {
+            "sources": sources,
+            "evidence_items": existing_evidence,
+            "findings": deduped_findings,
+            "contradictions": merged_contradictions,
+            "duplicate_findings_removed": total_removed,
+            "truncated_sources_count": truncated_count,
+            "extraction_failures": extraction_failures,
+            "current_stage": "evidence_extraction",
+            "progress": 64,
+            "stage_history": [*state.get("stage_history", []), "evidence_extraction"],
+            "events": events_out,
+        }
+
+    return evidence_extraction_node

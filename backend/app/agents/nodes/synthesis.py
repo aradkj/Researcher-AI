@@ -1,0 +1,111 @@
+"""Synthesis node enforcing separation between verified, contradicted, and unsupported claims."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.agents.nodes.common import (
+    ResearchGraphDeps,
+    call_llm_json,
+    normalize_whitespace,
+    notify,
+    should_abort,
+)
+from app.agents.prompts.templates import build_synthesis_prompt
+from app.agents.state import ResearchGraphState
+
+
+def make_synthesis_node(deps: ResearchGraphDeps):
+    async def synthesis_node(state: ResearchGraphState) -> dict[str, Any]:
+        if should_abort(state, deps):
+            return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+        findings = list(state.get("findings", []))
+        if not findings:
+            summary = (
+                "No verified external evidence was retrieved for this research question, "
+                "so definitive conclusions could not be established."
+            )
+            notes = (
+                "Search returned no usable sources or the search provider failed/was unconfigured. "
+                "Review the Limitations section and configure a working search provider to retry."
+            )
+            ev = await notify(
+                deps,
+                "synthesis",
+                "warning",
+                "Synthesized honest insufficient-evidence summary.",
+                86,
+            )
+            return {
+                "executive_summary": summary,
+                "synthesis_notes": notes,
+                "current_stage": "synthesis",
+                "progress": 86,
+                "stage_history": [*state.get("stage_history", []), "synthesis"],
+                "events": [*state.get("events", []), ev],
+            }
+
+        verified = [
+            f
+            for f in findings
+            if f.get("verification_status") in {"supported", "partially_supported"}
+        ]
+        contradicted = [f for f in findings if f.get("verification_status") == "contradicted"]
+        unverified = [
+            f
+            for f in findings
+            if f.get("verification_status") in {"unsupported", "unverifiable", None, ""}
+        ]
+
+        sections: list[str] = []
+        if verified:
+            sections.append("VERIFIED / PARTIALLY SUPPORTED CLAIMS (may ground conclusions):")
+            for f in verified[:20]:
+                sections.append(
+                    f"- [{f.get('verification_status')}] {f.get('claim')} (source: {f.get('source_url')})"
+                )
+        if contradicted:
+            sections.append("\nCONTRADICTED CLAIMS (present both sides honestly; do NOT pick one arbitrarily):")
+            for f in contradicted[:10]:
+                sections.append(f"- [contradicted] {f.get('claim')} (source: {f.get('source_url')})")
+        if unverified:
+            sections.append(
+                "\nUNVERIFIED / UNSUPPORTED CLAIMS (DO NOT present as established facts; mention uncertainty only if relevant):"
+            )
+            for f in unverified[:10]:
+                sections.append(
+                    f"- [{f.get('verification_status', 'unverifiable')}] {f.get('claim')} (source: {f.get('source_url')})"
+                )
+        findings_block = "\n".join(sections)
+
+        prompt = build_synthesis_prompt(
+            state["normalized_question"],
+            state.get("objective", ""),
+            state.get("subquestions", []),
+            findings_block,
+            state.get("contradictions", []),
+            state.get("gaps", []),
+            state.get("limitations", []),
+        )
+        data = await call_llm_json(deps, state["model_name"], prompt)
+        exec_summary = normalize_whitespace(str(data.get("executive_summary", "")))
+        notes = str(data.get("synthesis_notes", "")).strip()
+        takeaways = [str(t).strip() for t in data.get("key_takeaways", []) if str(t).strip()]
+        if takeaways:
+            notes = f"{notes}\n\n### Key Takeaways\n" + "\n".join(f"- {t}" for t in takeaways)
+        if not verified and not contradicted:
+            exec_summary = (
+                "Collected claims could not be verified directly against the retrieved source excerpts; "
+                "no definitive factual conclusion is established. " + exec_summary
+            ).strip()
+        ev = await notify(deps, "synthesis", "info", "Synthesized cross-source research findings.", 86)
+        return {
+            "executive_summary": exec_summary,
+            "synthesis_notes": notes,
+            "current_stage": "synthesis",
+            "progress": 86,
+            "stage_history": [*state.get("stage_history", []), "synthesis"],
+            "events": [*state.get("events", []), ev],
+        }
+
+    return synthesis_node

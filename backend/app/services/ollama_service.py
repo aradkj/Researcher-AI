@@ -1,0 +1,163 @@
+"""Service wrapping Ollama discovery, sync to DB, and live inference testing."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
+from app.core.exceptions import ExternalServiceError
+from app.db.models import ModelConfiguration
+from app.db.repositories.repositories import ConfigRepository
+from app.db.session import db_session
+from app.integrations.ollama.client import OllamaClient, OllamaModelInfo
+from app.schemas.api import ModelOut, ModelsStatusResponse, ModelTestResponse
+from app.services.settings_service import get_effective_runtime_config
+
+
+def make_ollama_client(db: Session) -> tuple[OllamaClient, str]:
+    effective = get_effective_runtime_config(db, get_settings())
+    client = OllamaClient(
+        base_url=str(effective["ollama_base_url"]),
+        timeout_seconds=int(effective["ollama_request_timeout_seconds"]),
+        num_ctx=int(effective["ollama_num_ctx"]),
+    )
+    return client, str(effective["ollama_default_model"])
+
+
+def _load_ollama_config_and_models() -> tuple[dict[str, Any], list[ModelOut]]:
+    with db_session() as db:
+        effective = get_effective_runtime_config(db, get_settings())
+        rows = ConfigRepository(db).list_models()
+        return effective, [ModelOut.model_validate(r) for r in rows]
+
+
+def _persist_discovered_models(
+    discovered: list[OllamaModelInfo],
+    *,
+    default_model: str,
+    num_ctx: int,
+) -> list[ModelOut]:
+    discovered_names = {m.name for m in discovered}
+    now = datetime.now(UTC)
+    with db_session() as db:
+        repo = ConfigRepository(db)
+        for row in repo.list_models():
+            if row.name not in discovered_names:
+                row.is_available = False
+        for info in discovered:
+            existing = repo.get_model(info.name)
+            if existing is None:
+                existing = ModelConfiguration(
+                    name=info.name,
+                    provider="ollama",
+                    family=info.family,
+                    parameter_size=info.parameter_size,
+                    quantization=info.quantization,
+                    size_bytes=info.size_bytes,
+                    is_available=True,
+                    is_default=(info.name == default_model),
+                    num_ctx=num_ctx,
+                    last_verified_at=now,
+                    metadata_json=info.details,
+                )
+                db.add(existing)
+            else:
+                existing.family = info.family
+                existing.parameter_size = info.parameter_size
+                existing.quantization = info.quantization
+                existing.size_bytes = info.size_bytes
+                existing.is_available = True
+                existing.num_ctx = num_ctx
+                existing.last_verified_at = now
+                existing.metadata_json = info.details
+                existing.is_default = info.name == default_model
+        db.flush()
+        return [ModelOut.model_validate(r) for r in repo.list_models()]
+
+
+async def sync_and_get_models_status_async() -> ModelsStatusResponse:
+    """Query Ollama asynchronously and perform sync DB reads/writes in worker threads."""
+    effective, models_out = await asyncio.to_thread(_load_ollama_config_and_models)
+    client = OllamaClient(
+        base_url=str(effective["ollama_base_url"]),
+        timeout_seconds=int(effective["ollama_request_timeout_seconds"]),
+        num_ctx=int(effective["ollama_num_ctx"]),
+    )
+    default_model = str(effective["ollama_default_model"])
+    connected, _, health_msg = await client.check_health()
+    running_models = await client.list_running_models() if connected else []
+    error: str | None = None
+
+    if connected:
+        try:
+            discovered = await client.list_models()
+            models_out = await asyncio.to_thread(
+                _persist_discovered_models,
+                discovered,
+                default_model=default_model,
+                num_ctx=client.num_ctx,
+            )
+        except Exception as exc:
+            error = str(exc)
+    else:
+        error = health_msg or "Ollama server is unreachable."
+
+    return ModelsStatusResponse(
+        ollama_connected=connected,
+        ollama_base_url=client.base_url,
+        active_model=default_model,
+        error=error,
+        models=models_out,
+        running_models=running_models,
+    )
+
+
+async def test_model_inference_async(
+    *,
+    model_name: str | None,
+    prompt: str,
+) -> ModelTestResponse:
+    """Execute a live inference test without blocking the event loop on DB reads."""
+    effective, _ = await asyncio.to_thread(_load_ollama_config_and_models)
+    client = OllamaClient(
+        base_url=str(effective["ollama_base_url"]),
+        timeout_seconds=int(effective["ollama_request_timeout_seconds"]),
+        num_ctx=int(effective["ollama_num_ctx"]),
+    )
+    default_model = str(effective["ollama_default_model"])
+    target = (model_name or default_model).strip()
+    start = time.perf_counter()
+    try:
+        result = await client.chat(
+            target,
+            [{"role": "user", "content": prompt}],
+            temperature=0.1,
+            timeout_seconds=min(60, client.timeout_seconds),
+        )
+        return ModelTestResponse(
+            success=True,
+            model_name=result.model,
+            response_text=result.content,
+            latency_ms=result.latency_ms,
+        )
+    except ExternalServiceError as exc:
+        elapsed = int((time.perf_counter() - start) * 1000)
+        return ModelTestResponse(
+            success=False,
+            model_name=target,
+            latency_ms=elapsed,
+            error=exc.message,
+        )
+    except Exception as exc:
+        elapsed = int((time.perf_counter() - start) * 1000)
+        return ModelTestResponse(
+            success=False,
+            model_name=target,
+            latency_ms=elapsed,
+            error=str(exc),
+        )

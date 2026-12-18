@@ -1,0 +1,54 @@
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  background: #f4f6f9;
+}
+
+.markdown-report {
+  line-height: 1.7;
+  color: #1f2937;
+}
+
+.markdown-report h1 {
+  font-size: 1.65rem;
+  border-bottom: 1px solid #e5e7eb;
+  padding-bottom: 8px;
+  margin-top: 0;
+}
+
+.markdown-report h2 {
+  font-size: 1.25rem;
+  color: #1e3a8a;
+  margin-top: 24px;
+}
+
+.markdown-report table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 14px 0;
+  font-size: 0.9rem;
+}
+
+.markdown-report th,
+.markdown-report td {
+  border: 1px solid #d1d5db;
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.markdown-report th {
+  background: #f3f4f6;
+  font-weight: 600;
+}
+
+.markdown-report code {
+  background: #f1f5f9;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 0.875em;
+}

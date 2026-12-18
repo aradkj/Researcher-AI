@@ -1,0 +1,48 @@
+"""Intake node: validate, normalize, and initialize state for a research question."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.agents.nodes.common import ResearchGraphDeps, normalize_whitespace, notify, should_abort
+from app.agents.state import ResearchGraphState
+
+
+def make_intake_node(deps: ResearchGraphDeps):
+    async def intake_node(state: ResearchGraphState) -> dict[str, Any]:
+        if should_abort(state, deps):
+            return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+        raw = normalize_whitespace(state.get("raw_question", ""))
+        if len(raw) < 5:
+            return {
+                "status": "failed",
+                "error_message": "Research question is too short (minimum 5 characters).",
+                "current_stage": "intake",
+            }
+        ev = await notify(deps, "intake", "info", "Validated and normalized research question.", 5)
+        return {
+            "raw_question": raw,
+            "normalized_question": raw,
+            "title": state.get("title") or raw[:90],
+            "current_stage": "intake",
+            "progress": 5,
+            "iteration": state.get("iteration", 0),
+            "searches_executed": state.get("searches_executed", 0),
+            "sources": state.get("sources", []),
+            "evidence_items": state.get("evidence_items", []),
+            "findings": state.get("findings", []),
+            "verification_results": state.get("verification_results", []),
+            "executed_queries": state.get("executed_queries", []),
+            "search_errors": state.get("search_errors", []),
+            "contradictions": state.get("contradictions", []),
+            "gaps": state.get("gaps", []),
+            "limitations": state.get("limitations", []),
+            "duplicate_findings_removed": state.get("duplicate_findings_removed", 0),
+            "truncated_sources_count": state.get("truncated_sources_count", 0),
+            "extraction_failures": state.get("extraction_failures", []),
+            "stage_history": [*state.get("stage_history", []), "intake"],
+            "events": [*state.get("events", []), ev],
+            "status": "running",
+        }
+
+    return intake_node
