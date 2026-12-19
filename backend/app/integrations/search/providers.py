@@ -136,6 +136,8 @@ class TavilySearchProvider(SearchProvider):
                 raise SearchTransientError(f"Tavily temporarily unavailable (HTTP {resp.status_code}).")
             resp.raise_for_status()
             data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("results", []), list):
+                raise SearchTransientError("Tavily returned a malformed JSON response.")
             results: list[SearchResultItem] = []
             seen: set[str] = set()
             for item in data.get("results", []):
@@ -216,7 +218,11 @@ class BraveSearchProvider(SearchProvider):
                 raise SearchTransientError(f"Brave temporarily unavailable (HTTP {resp.status_code}).")
             resp.raise_for_status()
             data = resp.json()
+            if not isinstance(data, dict) or not isinstance(data.get("web", {}), dict):
+                raise SearchTransientError("Brave returned a malformed JSON response.")
             web_results = (data.get("web") or {}).get("results") or []
+            if not isinstance(web_results, list):
+                raise SearchTransientError("Brave returned a malformed results list.")
             results: list[SearchResultItem] = []
             seen: set[str] = set()
             for item in web_results:
@@ -267,30 +273,72 @@ def _unwrap_duckduckgo_url(href: str) -> str:
     return href
 
 
-def _simplify_query(query: str, max_words: int = 6) -> str:
-    """Shorten a verbose Latin query into keywords while preserving Persian/non-Latin queries intact.
+_PERSIAN_QUERY_STOPWORDS = frozenset(
+    {
+        "و", "در", "به", "از", "با", "برای", "که", "این", "آن", "را", "یک", "یا", "تا",
+        "بر", "روی", "هم", "نیز", "اما", "ولی", "اگر", "زیرا", "درباره", "بین", "آیا",
+        "چه", "چگونه", "چیست", "چرا", "کدام", "است", "هست", "هستند", "بود", "شد", "می",
+        "شود", "می‌شود", "میشود", "کند", "می‌کند", "میکند", "باعث", "استفاده", "مزایای",
+    }
+)
+_ENGLISH_QUERY_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "into", "about", "what", "how", "are",
+        "does", "that", "their", "between", "on", "in", "of", "to", "a", "an",
+    }
+)
 
-    Never applies English stopword removal or destructive truncation to Persian/Arabic-script queries.
+
+def _has_persian_or_arabic_script(text: str) -> bool:
+    return any("\u0600" <= ch <= "\u06ff" for ch in text)
+
+
+def _simplify_query(query: str, max_words: int = 6) -> str:
+    """Shorten verbose queries into search-friendly keywords without damaging meaning.
+
+    - For Persian/Arabic-script queries: normalizes Arabic yeh/kaf, strips Persian/Latin
+      punctuation, removes ONLY Persian filler/interrogative stopwords (NEVER English
+      stopwords on Persian words), and preserves all English acronyms, product names,
+      and version numbers intact.
+    - For Latin queries: removes English filler stopwords and caps to `max_words`.
+    - For other non-Latin scripts: strips punctuation without destructive word stripping.
     """
-    cleaned = (
-        query.replace(":", " ")
+    normalized = (
+        (query or "")
+        .replace("ي", "ی")
+        .replace("ك", "ک")
+        .replace(":", " ")
         .replace(",", " ")
         .replace(";", " ")
         .replace("?", " ")
         .replace("؟", " ")
         .replace("،", " ")
+        .replace("؛", " ")
+        .replace("(", " ")
+        .replace(")", " ")
+        .replace("«", " ")
+        .replace("»", " ")
     )
-    cleaned = " ".join(cleaned.split())
+    cleaned = " ".join(normalized.split())
     if not cleaned:
         return ""
-    # Preserve Persian / Arabic-script / non-Latin queries without English stopword stripping
-    if any("\u0600" <= ch <= "\u06ff" or ord(ch) > 0x024f for ch in cleaned):
+
+    if _has_persian_or_arabic_script(cleaned):
+        words = [
+            w
+            for w in cleaned.split()
+            if w not in _PERSIAN_QUERY_STOPWORDS
+            and w.replace("\u200c", "") not in _PERSIAN_QUERY_STOPWORDS
+        ]
+        if not words:
+            words = cleaned.split()
+        # Preserve acronyms, product names, and version numbers even if sentence is long
+        return " ".join(words[: max(max_words, 6)])
+
+    if any(ord(ch) > 0x024f for ch in cleaned):
         return cleaned
-    stop = {
-        "the", "and", "for", "with", "from", "into", "about", "what", "how", "are",
-        "does", "that", "their", "between", "on", "in", "of", "to", "a", "an",
-    }
-    words = [w for w in cleaned.split() if len(w) > 1 and w.lower() not in stop]
+
+    words = [w for w in cleaned.split() if len(w) > 1 and w.lower() not in _ENGLISH_QUERY_STOPWORDS]
     if not words:
         words = cleaned.split()
     return " ".join(words[:max_words])
@@ -432,15 +480,23 @@ class DuckDuckGoSearchProvider(SearchProvider):
 class FallbackSearchProvider(SearchProvider):
     """Controlled ordered fallback chain across search providers.
 
-    - Uses the first provider that succeeds (including legitimate empty `[]` results).
     - Falls back on transient errors (`SearchTransientError`).
-    - Surfaces permanent auth errors (`SearchAuthError`) without silently swallowing them.
+    - Surfaces permanent auth errors (`SearchAuthError`) immediately without hiding them.
+    - Empty-result fallback is explicit via `fallback_on_empty`:
+      - `False` (default, backward-compatible): accepts a legitimate `[]` response without
+        calling secondary providers.
+      - `True`: tries the next configured provider when an earlier provider returns `[]`.
+    - Bounds total provider calls per search via `max_provider_attempts`.
+    - Records per-attempt outcomes in `last_attempts` and errors in `last_errors` (no secrets).
     """
 
     providers: list[SearchProvider]
     name: str = "fallback"
     requires_api_key: bool = False
+    fallback_on_empty: bool = False
+    max_provider_attempts: int = 3
     last_errors: list[str] = field(default_factory=list)
+    last_attempts: list[dict[str, str]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.providers:
@@ -451,18 +507,35 @@ class FallbackSearchProvider(SearchProvider):
 
     async def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
         self.last_errors = []
+        self.last_attempts = []
         auth_errors: list[str] = []
         transient_errors: list[str] = []
+        attempts = 0
+        saw_empty_success = False
 
         for provider in self.providers:
+            if attempts >= max(1, self.max_provider_attempts):
+                break
             if not provider.is_configured():
+                self.last_attempts.append({"provider": provider.name, "outcome": "skipped_unconfigured"})
                 continue
+            attempts += 1
             try:
-                return await provider.search(query, max_results=max_results)
+                results = await provider.search(query, max_results=max_results)
+                if results:
+                    self.last_attempts.append({"provider": provider.name, "outcome": "ok"})
+                    return results
+                saw_empty_success = True
+                self.last_attempts.append({"provider": provider.name, "outcome": "empty"})
+                if not self.fallback_on_empty:
+                    return []
+                logger.info("search_provider_empty_fallback", provider=provider.name)
+                continue
             except SearchAuthError as exc:
                 msg = f"{provider.name}: {exc.message}"
                 self.last_errors.append(msg)
                 auth_errors.append(msg)
+                self.last_attempts.append({"provider": provider.name, "outcome": "auth_error"})
                 logger.warning("search_provider_auth_error", provider=provider.name, error=exc.message)
                 # Permanent auth errors are NOT silently hidden — fail immediately
                 raise SearchAuthError(msg) from exc
@@ -470,6 +543,7 @@ class FallbackSearchProvider(SearchProvider):
                 msg = f"{provider.name}: {exc.message}"
                 self.last_errors.append(msg)
                 transient_errors.append(msg)
+                self.last_attempts.append({"provider": provider.name, "outcome": "transient_error"})
                 logger.warning(
                     "search_provider_transient_fallback",
                     provider=provider.name,
@@ -479,6 +553,8 @@ class FallbackSearchProvider(SearchProvider):
 
         if auth_errors:
             raise SearchAuthError("; ".join(auth_errors))
+        if saw_empty_success:
+            return []
         if transient_errors:
             raise SearchTransientError(
                 f"All search providers failed: {'; '.join(transient_errors)}"
@@ -494,6 +570,7 @@ def build_search_provider(
     timeout_seconds: int = 20,
     client: httpx.AsyncClient | None = None,
     enable_fallback: bool = True,
+    fallback_on_empty: bool = False,
 ) -> SearchProvider:
     """Instantiate the requested search provider with optional controlled fallback."""
     normalized = provider_name.strip().lower()
@@ -507,7 +584,8 @@ def build_search_provider(
             )
         if enable_fallback:
             return FallbackSearchProvider(
-                providers=[tavily, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)]
+                providers=[tavily, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)],
+                fallback_on_empty=fallback_on_empty,
             )
         return tavily
     if normalized == "brave":
@@ -520,7 +598,8 @@ def build_search_provider(
             )
         if enable_fallback:
             return FallbackSearchProvider(
-                providers=[brave, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)]
+                providers=[brave, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)],
+                fallback_on_empty=fallback_on_empty,
             )
         return brave
     if normalized == "duckduckgo":

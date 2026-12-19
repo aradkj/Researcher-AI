@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from app.agents.multilingual import classify_query_origin, detect_language, normalize_query_text
 from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort
 from app.agents.state import ResearchGraphState
+from app.core.security import canonicalize_url, extract_registrable_domain
 
 
 def make_search_node(deps: ResearchGraphDeps):
@@ -70,6 +72,15 @@ def make_search_node(deps: ResearchGraphDeps):
             }
 
         new_count = 0
+        duplicate_hits_skipped = 0
+        seen_raw_urls: set[str] = set()
+        for existing_r in raw_results:
+            u = str(existing_r.get("canonical_url") or existing_r.get("url") or "").strip()
+            if u:
+                try:
+                    seen_raw_urls.add(canonicalize_url(u))
+                except Exception:
+                    seen_raw_urls.add(u)
         for query in batch:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
@@ -97,11 +108,21 @@ def make_search_node(deps: ResearchGraphDeps):
                 hits = await deps.search_provider.search(query, max_results=deps.search_max_results)
                 outcome = "ok" if hits else "empty"
                 for hit in hits:
+                    canon_u = hit.canonical_url or hit.url
+                    with contextlib.suppress(Exception):
+                        canon_u = canonicalize_url(canon_u)
+                    if canon_u and canon_u in seen_raw_urls:
+                        duplicate_hits_skipped += 1
+                        continue
+                    if canon_u:
+                        seen_raw_urls.add(canon_u)
                     raw_results.append(
                         {
                             "title": hit.title,
                             "url": hit.url,
+                            "canonical_url": canon_u,
                             "domain": hit.domain,
+                            "registrable_domain": extract_registrable_domain(hit.url),
                             "provider": hit.provider,
                             "query_used": query,
                             "query_language": q_lang,
@@ -109,7 +130,7 @@ def make_search_node(deps: ResearchGraphDeps):
                             "snippet": hit.snippet,
                         }
                     )
-                new_count += len(hits)
+                    new_count += 1
             except Exception as exc:
                 outcome = "error"
                 errors.append(f"Query '{query}' failed: {exc}")
@@ -128,6 +149,10 @@ def make_search_node(deps: ResearchGraphDeps):
                 )
             searches_done += 1
 
+        unique_reg_domains = {
+            str(r.get("registrable_domain") or "") for r in raw_results if r.get("registrable_domain")
+        }
+        empty_queries_count = sum(1 for m in executed_meta if m.get("outcome") == "empty")
         ev = await notify(
             deps,
             "search",
@@ -137,6 +162,10 @@ def make_search_node(deps: ResearchGraphDeps):
             {
                 "queries": batch,
                 "new_results": new_count,
+                "duplicate_hits_skipped": duplicate_hits_skipped,
+                "unique_canonical_urls": len(seen_raw_urls),
+                "unique_registrable_domains": len(unique_reg_domains),
+                "empty_queries_count": empty_queries_count,
                 "errors_count": len(errors),
                 "query_metadata": executed_meta[-len(batch) :] if batch else [],
             },
