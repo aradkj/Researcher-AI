@@ -84,12 +84,33 @@ def build_planning_prompt(
     objective: str,
     subquestions: list[str],
     max_queries: int,
+    *,
+    question_language: str = "en",
 ) -> str:
     sub_list = "\n".join(f"- {s}" for s in subquestions)
+    multilingual_note = ""
+    if question_language in {"fa", "mixed"}:
+        multilingual_note = (
+            "\nMULTILINGUAL PERSIAN/ENGLISH RETRIEVAL RULES:\n"
+            "- The research question is in Persian (or mixed Persian/English). "
+            "Preserve the original Persian question semantics.\n"
+            "- Include at least one concise Persian technical query (keeping acronyms, product names, "
+            "versions, numbers, and units intact) AND, when `max_queries >= 2`, one accurate English-equivalent "
+            "technical query if authoritative English documentation is likely helpful.\n"
+            "- Avoid literal translations that distort technical terms.\n"
+            "- For every planned query, include matching language (`fa`, `en`, or `mixed`) and origin "
+            "(`original`, `original_variant`, or `english_equivalent`) in `query_metadata`.\n"
+        )
+    json_extra = ""
+    if question_language in {"fa", "mixed"}:
+        json_extra = (
+            '  "query_metadata": [{"query": "query 1", "language": "fa", "origin": "original", "subquestion": "..."}],\n'
+        )
     return (
         f"Design a concise web research plan for the question below.\n"
         f"Generate up to {max_queries} SHORT, keyword-style search queries (3 to 7 words each, NO colons, commas, or full sentences) covering the subquestions.\n"
-        f'Example good query: "PostgreSQL B-tree vs GIN index performance"\n\n'
+        f'Example good query: "PostgreSQL B-tree vs GIN index performance"\n'
+        f"{multilingual_note}\n"
         f"Question: {normalized_question}\n"
         f"Objective: {objective}\n"
         f"Subquestions:\n{sub_list}\n\n"
@@ -97,6 +118,7 @@ def build_planning_prompt(
         "{\n"
         '  "methodology": "Brief description of the planned research methodology",\n'
         '  "planned_queries": ["query 1", "query 2"],\n'
+        f"{json_extra}"
         '  "quality_criteria": ["criterion 1", "criterion 2"]\n'
         "}"
     )

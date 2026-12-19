@@ -13,11 +13,17 @@ class CollectedSource(TypedDict, total=False):
     redirect_chain: list[str]
     title: str
     domain: str
+    registrable_domain: str
     provider: str
     query_used: str
+    query_language: str
+    query_origin: str
     snippet: str
     extracted_content: str
     evidence_summary: str
+    source_language: str  # fa | en | mixed | unknown
+    source_language_confidence: str  # medium | low | none
+    source_language_method: str
     published_date: str | None
     author: str | None
     quality_score: float
@@ -68,6 +74,7 @@ class EvidenceItem(TypedDict, total=False):
     excerpt_verified: bool
     excerpt_match_type: str  # exact | normalized | approximate | unverified
     excerpt_location: str | None
+    source_language: str  # fa | en | mixed | unknown
     directness: str  # direct | indirect | contextual
     entities: list[str]
     dates: list[str]
@@ -84,6 +91,7 @@ class ResearchPlan(TypedDict, total=False):
     methodology: str
     subquestions: list[str]
     planned_queries: list[str]
+    query_metadata: list[dict[str, Any]]
     quality_criteria: list[str]
 
 
@@ -103,6 +111,8 @@ class ResearchGraphState(TypedDict, total=False):
 
     # Question & planning
     raw_question: str
+    question_language: str  # fa | en | mixed | unknown
+    question_language_confidence: str  # medium | low | none
     title: str
     normalized_question: str
     objective: str
@@ -112,8 +122,12 @@ class ResearchGraphState(TypedDict, total=False):
 
     # Search & loop control
     pending_queries: list[str]
+    pending_query_metadata: list[dict[str, Any]]
     executed_queries: list[str]
+    executed_query_metadata: list[dict[str, Any]]
     raw_search_results: list[dict[str, Any]]
+    source_language_summary: dict[str, int]
+    english_only_for_persian_question: bool
     iteration: int
     searches_executed: int
     search_errors: list[str]
@@ -136,9 +150,13 @@ class ResearchGraphState(TypedDict, total=False):
     extraction_failures: list[str]
     excerpt_retries: int
     excerpt_retry_succeeded: int
-    exact_quotes_count: int
+    verbatim_exact_quotes_count: int
+    normalized_quotes_count: int
+    verified_quotes_count: int
+    exact_quotes_count: int  # Deprecated legacy alias for verified_quotes_count (exact + normalized)
     approximate_quotes_count: int
     rejected_quotes_count: int
+    quote_metric_records: dict[str, str]
 
     # Synthesis & report outputs
     executive_summary: str

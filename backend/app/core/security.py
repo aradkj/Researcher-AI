@@ -14,8 +14,13 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 import httpcore
 import httpx
 from httpcore._backends.anyio import AnyIOBackend
+from publicsuffixlist import PublicSuffixList
 
 from app.core.exceptions import SecurityViolationError
+
+# Offline bundled Mozilla Public Suffix List snapshot (zero runtime network calls).
+# Update by bumping the pinned `publicsuffixlist==1.1.2.YYYYMMDD` version in requirements.txt.
+_PSL = PublicSuffixList(accept_unknown=True, only_icann=False)
 
 ALLOWED_EXTERNAL_SCHEMES = frozenset({"http", "https"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -464,6 +469,82 @@ def redact_mapping(data: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def extract_domain(url: str) -> str:
-    """Extract normalized lowercase domain from a URL."""
-    parsed = urlparse(url)
-    return (parsed.hostname or "").lower()
+    """Extract normalized lowercase hostname from a URL (NOT registrable domain)."""
+    if not url or not isinstance(url, str):
+        return ""
+    parsed = urlparse(url.strip())
+    return (parsed.hostname or "").lower().rstrip(".")
+
+
+def extract_registrable_domain(url_or_host: str) -> str:
+    """Resolve the PSL-aware eTLD+1 registrable domain (offline snapshot, zero network calls).
+
+    Note: A registrable domain is a domain-level independence proxy and does NOT prove
+    that two distinct domains are operated by independent organizations/publishers.
+
+    - Supports multi-level public suffixes (e.g., `co.uk`, `com.au`) and private suffixes
+      (e.g., `github.io`).
+    - Normalizes casing, trailing dots, ports, `www.`, and IDN/punycode.
+    - Returns normalized IP literal for valid IPv4/IPv6 addresses.
+    - Returns `""` for malformed URLs, unsupported schemes, or public-suffix-only hosts.
+    """
+    if not url_or_host or not isinstance(url_or_host, str):
+        return ""
+    raw = url_or_host.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+
+    # Handle bare IPv4/IPv6 literals (with or without brackets) before URI parsing
+    try:
+        return str(ipaddress.ip_address(raw.strip("[]")))
+    except ValueError:
+        pass
+
+    host = ""
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() not in ALLOWED_EXTERNAL_SCHEMES:
+            return ""
+        try:
+            _ = parsed.port
+        except ValueError:
+            return ""
+        host = (parsed.hostname or "").strip()
+    else:
+        # Reject non-HTTP URI schemes like `javascript:alert(1)` or `mailto:a@b.com`
+        if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw) and not re.match(
+            r"^[^:/?#]+:\d+(?:[/?#].*)?$", raw
+        ):
+            return ""
+        parsed = urlparse(f"http://{raw}")
+        try:
+            _ = parsed.port
+        except ValueError:
+            return ""
+        host = (parsed.hostname or "").strip()
+
+    host = host.lower().rstrip(".")
+    if not host:
+        return ""
+
+    try:
+        addr = ipaddress.ip_address(host)
+        return str(addr)
+    except ValueError:
+        pass
+
+    # Normalize IDN / punycode consistently via IDNA so Unicode and ACE forms match identically
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return ""
+
+    # Reject labels that are invalid/empty (e.g., `foo..bar`)
+    labels = ascii_host.split(".")
+    if len(labels) < 2 or any(not lbl for lbl in labels):
+        return ""
+
+    registrable = _PSL.privatesuffix(ascii_host)
+    if not registrable:
+        return ""
+    return registrable.lower()

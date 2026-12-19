@@ -103,6 +103,12 @@ def build_structured_report(
     duplicate_findings_removed: int = 0,
     truncated_sources_count: int = 0,
     extraction_failures: list[str] | None = None,
+    question_language: str = "unknown",
+    original_question: str = "",
+    query_metadata: list[dict[str, Any]] | None = None,
+    source_language_summary: dict[str, int] | None = None,
+    english_only_for_persian_question: bool = False,
+    quote_metrics: dict[str, int] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Build Markdown, safe HTML, and structured JSON report artifacts."""
     generated_at = datetime.now(UTC).isoformat()
@@ -110,6 +116,9 @@ def build_structured_report(
     breakdown = dict(confidence_breakdown or {})
     ev_items = list(evidence_items or [])
     ext_failures = list(extraction_failures or [])
+    q_meta = list(query_metadata or [])
+    lang_summary = dict(source_language_summary or {})
+    q_metrics = dict(quote_metrics or {})
 
     established_findings = [
         f
@@ -127,6 +136,8 @@ def build_structured_report(
         "task_id": task_id,
         "title": title,
         "question": question,
+        "original_question": original_question or question,
+        "question_language": question_language,
         "objective": objective,
         "generated_at": generated_at,
         "model_name": model_name,
@@ -135,6 +146,9 @@ def build_structured_report(
         "executive_summary": executive_summary,
         "methodology": methodology,
         "subquestions": subquestions,
+        "query_metadata": q_meta,
+        "source_language_summary": lang_summary,
+        "english_only_for_persian_question": english_only_for_persian_question,
         "synthesis_notes": synthesis_notes,
         "findings": findings,
         "evidence_items": ev_items,
@@ -147,6 +161,7 @@ def build_structured_report(
             "duplicate_findings_removed": duplicate_findings_removed,
             "truncated_sources_count": truncated_sources_count,
             "extraction_failures": ext_failures,
+            **q_metrics,
         },
         "confidence": {
             "level": confidence_level,
@@ -266,19 +281,32 @@ def build_structured_report(
         md_lines.append("- No major limitations recorded.")
         md_lines.append("")
 
+    if english_only_for_persian_question:
+        md_lines.extend(
+            [
+                "> **Language Disclosure:** This Persian/mixed-language question retrieved **only English-language sources**. "
+                "Quotes remain verbatim in their original English source language and are NOT translated.",
+                "",
+            ]
+        )
+
     md_lines.extend(["## Source References", ""])
     if sources:
         for idx, s in enumerate(sources, start=1):
             s_title = str(s.get("title") or s.get("url") or "Source")
             s_url = _safe_markdown_url(str(s.get("url", "")))
             s_domain = str(s.get("domain", ""))
+            s_reg = str(s.get("registrable_domain") or "")
+            s_lang = str(s.get("source_language") or "")
             s_status = str(s.get("status", "collected"))
             s_score = float(s.get("quality_score", 0.5))
             s_time = str(s.get("retrieved_at", ""))
             s_summary = str(s.get("evidence_summary") or s.get("snippet") or "").strip()
             s_ref = f"[{s_title}]({s_url})" if s_url else s_title
+            domain_meta = f"`{s_domain}`" + (f", eTLD+1 `{s_reg}`" if s_reg and s_reg != s_domain else "")
+            lang_meta = f", lang `{s_lang}`" if s_lang else ""
             md_lines.append(
-                f"{idx}. {s_ref} (`{s_domain}`, quality `{s_score:.2f}`, status `{s_status}`, retrieved `{s_time}`)"
+                f"{idx}. {s_ref} ({domain_meta}{lang_meta}, quality `{s_score:.2f}`, status `{s_status}`, retrieved `{s_time}`)"
             )
             if s_summary:
                 md_lines.append(f"   - {s_summary[:320]}")
@@ -298,8 +326,26 @@ def build_structured_report(
         penalties = breakdown.get("penalties") or {}
         if isinstance(penalties, dict) and penalties:
             md_lines.append("**Applied Penalties:** " + ", ".join(f"`{k}=-{v}`" for k, v in penalties.items()))
-        if "independent_domains" in breakdown:
+        if "unique_registrable_domains" in breakdown:
+            md_lines.append(
+                f"**Source Diversity:** `{breakdown.get('unique_source_urls', 0)}` unique URL(s), "
+                f"`{breakdown.get('unique_hostnames', 0)}` hostname(s), "
+                f"`{breakdown['unique_registrable_domains']}` registrable domain(s) "
+                "_(domain-level proxy; does not prove publisher independence)_"
+            )
+        elif "independent_domains" in breakdown:
             md_lines.append(f"**Independent Domains:** `{breakdown['independent_domains']}`")
+        if q_metrics:
+            md_lines.append(
+                "**Quote Integrity Metrics:** "
+                f"`verbatim_exact={q_metrics.get('verbatim_exact_quotes_count', 0)}`, "
+                f"`normalized={q_metrics.get('normalized_quotes_count', 0)}`, "
+                f"`verified={q_metrics.get('verified_quotes_count', 0)}`, "
+                f"`approximate={q_metrics.get('approximate_quotes_count', 0)}`, "
+                f"`rejected={q_metrics.get('rejected_quotes_count', 0)}`, "
+                f"`retries={q_metrics.get('excerpt_retries', 0)}`, "
+                f"`retry_succeeded={q_metrics.get('excerpt_retry_succeeded', 0)}`"
+            )
         md_lines.append("")
 
     md_lines.extend(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.agents.multilingual import detect_language
 from app.agents.nodes.common import ResearchGraphDeps, normalize_whitespace, notify, should_abort
 from app.agents.state import ResearchGraphState
 
@@ -19,10 +20,20 @@ def make_intake_node(deps: ResearchGraphDeps):
                 "error_message": "Research question is too short (minimum 5 characters).",
                 "current_stage": "intake",
             }
-        ev = await notify(deps, "intake", "info", "Validated and normalized research question.", 5)
+        q_lang, q_lang_conf, _q_lang_method = detect_language(raw)
+        ev = await notify(
+            deps,
+            "intake",
+            "info",
+            "Validated and normalized research question.",
+            5,
+            {"question_language": q_lang, "question_language_confidence": q_lang_conf},
+        )
         return {
             "raw_question": raw,
             "normalized_question": raw,
+            "question_language": q_lang,
+            "question_language_confidence": q_lang_conf,
             "title": state.get("title") or raw[:90],
             "current_stage": "intake",
             "progress": 5,
@@ -33,6 +44,8 @@ def make_intake_node(deps: ResearchGraphDeps):
             "findings": state.get("findings", []),
             "verification_results": state.get("verification_results", []),
             "executed_queries": state.get("executed_queries", []),
+            "executed_query_metadata": state.get("executed_query_metadata", []),
+            "pending_query_metadata": state.get("pending_query_metadata", []),
             "search_errors": state.get("search_errors", []),
             "contradictions": state.get("contradictions", []),
             "gaps": state.get("gaps", []),
@@ -40,6 +53,17 @@ def make_intake_node(deps: ResearchGraphDeps):
             "duplicate_findings_removed": state.get("duplicate_findings_removed", 0),
             "truncated_sources_count": state.get("truncated_sources_count", 0),
             "extraction_failures": state.get("extraction_failures", []),
+            "verbatim_exact_quotes_count": state.get("verbatim_exact_quotes_count", 0),
+            "normalized_quotes_count": state.get("normalized_quotes_count", 0),
+            "verified_quotes_count": state.get("verified_quotes_count", 0),
+            "exact_quotes_count": state.get("exact_quotes_count", 0),
+            "approximate_quotes_count": state.get("approximate_quotes_count", 0),
+            "rejected_quotes_count": state.get("rejected_quotes_count", 0),
+            "excerpt_retries": state.get("excerpt_retries", 0),
+            "excerpt_retry_succeeded": state.get("excerpt_retry_succeeded", 0),
+            "quote_metric_records": state.get("quote_metric_records", {}),
+            "source_language_summary": state.get("source_language_summary", {}),
+            "english_only_for_persian_question": state.get("english_only_for_persian_question", False),
             "stage_history": [*state.get("stage_history", []), "intake"],
             "events": [*state.get("events", []), ev],
             "status": "running",

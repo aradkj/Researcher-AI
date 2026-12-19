@@ -83,9 +83,14 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
         truncated_count = int(state.get("truncated_sources_count", 0))
         excerpt_retries = int(state.get("excerpt_retries", 0))
         excerpt_retry_succeeded = int(state.get("excerpt_retry_succeeded", 0))
-        exact_quotes_count = int(state.get("exact_quotes_count", 0))
-        approximate_quotes_count = int(state.get("approximate_quotes_count", 0))
-        rejected_quotes_count = int(state.get("rejected_quotes_count", 0))
+        # Idempotent per-finding quote metric records prevent double counting across checkpoint resume
+        quote_metric_records: dict[str, str] = dict(state.get("quote_metric_records") or {})
+        # Seed from existing evidence items if resuming from a pre-Wave-4.3 checkpoint
+        for existing_ev in existing_evidence:
+            eid = str(existing_ev.get("evidence_id") or "")
+            mtype = str(existing_ev.get("excerpt_match_type") or "")
+            if eid and eid not in quote_metric_records and mtype in {"exact", "normalized", "approximate", "unverified"}:
+                quote_metric_records[eid] = mtype
         events_out = list(state.get("events", []))
         added_findings_total = 0
 
@@ -236,14 +241,10 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
 
                 # Only exact/normalized substring matches count as verified excerpts (NEVER approximate!)
                 excerpt_verified = match_type in {"exact", "normalized"}
-                if excerpt_verified:
-                    exact_quotes_count += 1
-                elif match_type == "approximate":
-                    approximate_quotes_count += 1
-                else:
-                    rejected_quotes_count += 1
-
                 ev_id = stable_id("ev", src_id, matched_chunk_id or "0", claim.lower()[:120])
+                # Record quote match type idempotently by evidence_id (no double counting on resume)
+                if ev_id not in quote_metric_records:
+                    quote_metric_records[ev_id] = match_type
                 numbers_fmt = [f"{v}{u}" for v, u in extract_numbers_and_units(f"{claim} {excerpt}")]
                 dates_found = extract_dates_and_years(f"{claim} {excerpt}")
                 entities_found = extract_entities(f"{claim} {excerpt}")
@@ -266,6 +267,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                             excerpt_verified=excerpt_verified,
                             excerpt_match_type=match_type,
                             excerpt_location=excerpt_loc,
+                            source_language=str(source.get("source_language") or "unknown"),
                             directness="direct" if excerpt_verified else ("contextual" if match_type == "approximate" else "indirect"),
                             entities=entities_found,
                             dates=dates_found,
@@ -334,6 +336,12 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             if c not in merged_contradictions:
                 merged_contradictions.append(c)
 
+        verbatim_exact_quotes_count = sum(1 for v in quote_metric_records.values() if v == "exact")
+        normalized_quotes_count = sum(1 for v in quote_metric_records.values() if v == "normalized")
+        verified_quotes_count = verbatim_exact_quotes_count + normalized_quotes_count
+        approximate_quotes_count = sum(1 for v in quote_metric_records.values() if v == "approximate")
+        rejected_quotes_count = sum(1 for v in quote_metric_records.values() if v == "unverified")
+
         ev = await notify(
             deps,
             "evidence_extraction",
@@ -352,7 +360,10 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                 "evidence_items": len(existing_evidence),
                 "excerpt_retries": excerpt_retries,
                 "excerpt_retry_succeeded": excerpt_retry_succeeded,
-                "exact_quotes_count": exact_quotes_count,
+                "verbatim_exact_quotes_count": verbatim_exact_quotes_count,
+                "normalized_quotes_count": normalized_quotes_count,
+                "verified_quotes_count": verified_quotes_count,
+                "exact_quotes_count": verified_quotes_count,
                 "approximate_quotes_count": approximate_quotes_count,
                 "rejected_quotes_count": rejected_quotes_count,
             },
@@ -368,9 +379,13 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             "extraction_failures": extraction_failures,
             "excerpt_retries": excerpt_retries,
             "excerpt_retry_succeeded": excerpt_retry_succeeded,
-            "exact_quotes_count": exact_quotes_count,
+            "verbatim_exact_quotes_count": verbatim_exact_quotes_count,
+            "normalized_quotes_count": normalized_quotes_count,
+            "verified_quotes_count": verified_quotes_count,
+            "exact_quotes_count": verified_quotes_count,
             "approximate_quotes_count": approximate_quotes_count,
             "rejected_quotes_count": rejected_quotes_count,
+            "quote_metric_records": quote_metric_records,
             "current_stage": "evidence_extraction",
             "progress": 64,
             "stage_history": [*state.get("stage_history", []), "evidence_extraction"],

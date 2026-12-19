@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from app.agents.multilingual import detect_language, summarize_source_languages
 from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort, stable_id, utc_iso
 from app.agents.state import CollectedSource, ResearchGraphState
 from app.agents.tools.web_extractor import (
@@ -12,7 +13,12 @@ from app.agents.tools.web_extractor import (
     evaluate_source_quality,
     fetch_and_extract_source_metadata,
 )
-from app.core.security import canonicalize_url, extract_domain, validate_external_url
+from app.core.security import (
+    canonicalize_url,
+    extract_domain,
+    extract_registrable_domain,
+    validate_external_url,
+)
 
 FetchMetadataFn = Callable[..., Awaitable[SourceMetadata]]
 
@@ -58,11 +64,17 @@ def make_source_collection_node(
                         final_url=url,
                         title=str(item.get("title", url))[:300],
                         domain=extract_domain(url),
+                        registrable_domain=extract_registrable_domain(url),
                         provider=str(item.get("provider", deps.search_provider.name)),
                         query_used=str(item.get("query_used", "")),
+                        query_language=str(item.get("query_language", "unknown")),
+                        query_origin=str(item.get("query_origin", "original_variant")),
                         snippet=str(item.get("snippet", "")),
                         extracted_content="",
                         evidence_summary="",
+                        source_language="unknown",
+                        source_language_confidence="none",
+                        source_language_method="script_and_lexical_heuristic",
                         quality_score=0.05,
                         status="blocked",
                         extraction_status="failed",
@@ -90,11 +102,17 @@ def make_source_collection_node(
                         final_url=url,
                         title=str(item.get("title", url))[:300],
                         domain=extract_domain(url),
+                        registrable_domain=extract_registrable_domain(url),
                         provider=str(item.get("provider", deps.search_provider.name)),
                         query_used=str(item.get("query_used", "")),
+                        query_language=str(item.get("query_language", "unknown")),
+                        query_origin=str(item.get("query_origin", "original_variant")),
                         snippet=str(item.get("snippet", "")),
                         extracted_content="",
                         evidence_summary="",
+                        source_language="unknown",
+                        source_language_confidence="none",
+                        source_language_method="script_and_lexical_heuristic",
                         quality_score=0.05,
                         status="blocked",
                         extraction_status="failed",
@@ -139,7 +157,11 @@ def make_source_collection_node(
                 published_date=meta.published_date,
                 author=meta.author,
             )
+            src_lang, src_lang_conf, src_lang_method = detect_language(
+                extracted or f"{title} {snippet}"
+            )
             seen_canonical.add(meta.canonical_url)
+            final_for_domain = meta.final_url or url
             existing_sources.append(
                 CollectedSource(
                     source_id=stable_id("src", meta.canonical_url or canon_url),
@@ -148,12 +170,18 @@ def make_source_collection_node(
                     final_url=meta.final_url,
                     redirect_chain=meta.redirect_chain,
                     title=title,
-                    domain=extract_domain(meta.final_url or url),
+                    domain=extract_domain(final_for_domain),
+                    registrable_domain=extract_registrable_domain(final_for_domain),
                     provider=str(item.get("provider", deps.search_provider.name)),
                     query_used=str(item.get("query_used", "")),
+                    query_language=str(item.get("query_language", "unknown")),
+                    query_origin=str(item.get("query_origin", "original_variant")),
                     snippet=snippet,
                     extracted_content=extracted,
                     evidence_summary=snippet[:300],
+                    source_language=src_lang,
+                    source_language_confidence=src_lang_conf,
+                    source_language_method=src_lang_method,
                     published_date=meta.published_date,
                     author=meta.author,
                     quality_score=score_obj.total,
@@ -169,16 +197,27 @@ def make_source_collection_node(
             )
             newly_added += 1
 
+        lang_summary, only_en = summarize_source_languages([dict(s) for s in existing_sources])
+        q_lang = str(state.get("question_language") or "unknown")
+        english_only_for_fa = q_lang in {"fa", "mixed"} and only_en
+
         ev = await notify(
             deps,
             "source_collection",
             "info",
             f"Collected and validated {newly_added} new sources ({len(existing_sources)} total).",
             52,
-            {"total_sources": len(existing_sources), "new_sources": newly_added},
+            {
+                "total_sources": len(existing_sources),
+                "new_sources": newly_added,
+                "source_language_summary": lang_summary,
+                "english_only_for_persian_question": english_only_for_fa,
+            },
         )
         return {
             "sources": existing_sources,
+            "source_language_summary": lang_summary,
+            "english_only_for_persian_question": english_only_for_fa,
             "current_stage": "source_collection",
             "progress": 52,
             "stage_history": [*state.get("stage_history", []), "source_collection"],

@@ -32,9 +32,17 @@ class QuestionAnalysisOutput(_StrictLLMBase):
     subquestions: list[str] = Field(default_factory=list)
 
 
+class QueryMetaOutput(_StrictLLMBase):
+    query: str = ""
+    language: str = "unknown"
+    origin: str = "original"
+    subquestion: str = ""
+
+
 class ResearchPlanOutput(_StrictLLMBase):
     methodology: str = ""
     planned_queries: list[str] = Field(default_factory=list)
+    query_metadata: list[QueryMetaOutput] = Field(default_factory=list)
     quality_criteria: list[str] = Field(default_factory=list)
 
 

@@ -49,6 +49,14 @@ _SECRET_VALUE_RE = re.compile(
 )
 
 
+# Maximum recursive container depth before failing closed (subtrees beyond this limit are
+# replaced with "[REDACTED_DEPTH_LIMIT]" and NEVER returned unsanitized).
+_MAX_SANITIZE_DEPTH = 8
+_REDACTED_DEPTH_MARKER = "[REDACTED_DEPTH_LIMIT]"
+_REDACTED_CYCLE_MARKER = "[REDACTED_CYCLE]"
+_REDACTED_SECRET_MARKER = "[REDACTED_SECRET]"
+
+
 def _validate_identifier(value: str, field_name: str) -> str:
     clean = str(value or "")
     if "\x00" in clean or len(clean) > 120:
@@ -58,29 +66,102 @@ def _validate_identifier(value: str, field_name: str) -> str:
     return clean
 
 
-def _sanitize_value(value: Any, _depth: int = 0) -> Any:
-    """Recursively scrub secret keys and credential-like strings while preserving structure."""
-    if _depth > 8:
+def _is_secret_key(key: Any) -> bool:
+    lowered = str(key).lower()
+    return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
+
+
+def _sanitize_value(
+    value: Any,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> Any:
+    """Recursively scrub secret keys and credential-like values, FAILING CLOSED at depth limit.
+
+    Protection boundary:
+    - Removes mapping entries whose keys contain known secret markers (`api_key`, `password`,
+      `secret`, `token`, `credential`, `authorization`, `cookie`).
+    - Redacts credential-like string patterns (Bearer, `sk-`, `tvly-`, `BSA`, `gh*_`, `key=...`).
+    - Handles nested dicts, lists, tuples, sets, and UTF-8 bytes safely.
+    - Fails closed beyond `_MAX_SANITIZE_DEPTH` (replaces subtree with `_REDACTED_DEPTH_MARKER`)
+      and on cyclic containers (`_REDACTED_CYCLE_MARKER`).
+    - NOTE: Pattern-based redaction cannot detect every arbitrary unlabelled/high-entropy secret.
+    """
+    if value is None or isinstance(value, (bool, int, float)):
         return value
+
+    if _depth > _MAX_SANITIZE_DEPTH:
+        return _REDACTED_DEPTH_MARKER
+
     if isinstance(value, str):
-        return _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", value)
+        return _SECRET_VALUE_RE.sub(_REDACTED_SECRET_MARKER, value)
+
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            decoded = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return _REDACTED_SECRET_MARKER
+        scrubbed = _SECRET_VALUE_RE.sub(_REDACTED_SECRET_MARKER, decoded)
+        if scrubbed != decoded:
+            return scrubbed.encode("utf-8")
+        return bytes(value)
+
+    seen = set() if _seen is None else _seen
     if isinstance(value, dict):
-        sanitized: dict[Any, Any] = {}
-        for k, v in value.items():
-            if any(marker in str(k).lower() for marker in _SECRET_KEY_MARKERS):
-                continue
-            sanitized[k] = _sanitize_value(v, _depth + 1)
-        return sanitized
+        obj_id = id(value)
+        if obj_id in seen:
+            return _REDACTED_CYCLE_MARKER
+        seen.add(obj_id)
+        try:
+            sanitized: dict[Any, Any] = {}
+            for k, v in value.items():
+                if _is_secret_key(k):
+                    continue
+                sanitized[k] = _sanitize_value(v, _depth + 1, seen)
+            return sanitized
+        finally:
+            seen.discard(obj_id)
+
     if isinstance(value, list):
-        return [_sanitize_value(item, _depth + 1) for item in value]
+        obj_id = id(value)
+        if obj_id in seen:
+            return _REDACTED_CYCLE_MARKER
+        seen.add(obj_id)
+        try:
+            return [_sanitize_value(item, _depth + 1, seen) for item in value]
+        finally:
+            seen.discard(obj_id)
+
     if isinstance(value, tuple):
-        return tuple(_sanitize_value(item, _depth + 1) for item in value)
-    return value
+        obj_id = id(value)
+        if obj_id in seen:
+            return _REDACTED_CYCLE_MARKER
+        seen.add(obj_id)
+        try:
+            return tuple(_sanitize_value(item, _depth + 1, seen) for item in value)
+        finally:
+            seen.discard(obj_id)
+
+    if isinstance(value, set):
+        obj_id = id(value)
+        if obj_id in seen:
+            return _REDACTED_CYCLE_MARKER
+        seen.add(obj_id)
+        try:
+            return {_sanitize_value(item, _depth + 1, seen) for item in value}
+        finally:
+            seen.discard(obj_id)
+
+    # Unsupported opaque objects cannot be safely inspected for nested secrets; fail closed.
+    return _REDACTED_SECRET_MARKER
 
 
 def _scrub_metadata(meta: dict[str, Any]) -> dict[str, Any]:
     """Remove secret-like keys and credential values before checkpoint serialization."""
-    return dict(_sanitize_value(meta))
+    scrubbed = _sanitize_value(dict(meta))
+    if not isinstance(scrubbed, dict):
+        raise CheckpointIntegrityError("Checkpoint metadata failed safe sanitization.")
+    return scrubbed
 
 
 class CheckpointIntegrityError(RuntimeError):
@@ -272,12 +353,19 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
         checkpoint_id = _validate_identifier(str(checkpoint["id"]), "checkpoint_id")
         explicit_task_id = configurable.get("research_task_id") or _extract_task_id_from_thread(thread_id)
 
-        safe_checkpoint = dict(checkpoint)
-        if "channel_values" in safe_checkpoint and isinstance(safe_checkpoint["channel_values"], dict):
-            safe_checkpoint["channel_values"] = _sanitize_value(safe_checkpoint["channel_values"])
-        cp_type, cp_blob = self.serde.dumps_typed(safe_checkpoint)
-        safe_meta = _scrub_metadata(dict(get_checkpoint_metadata(config, metadata)))
-        meta_type, meta_blob = self.serde.dumps_typed(safe_meta)
+        # Sanitize the ENTIRE checkpoint payload (channel_values, pending_sends, versions, etc.),
+        # not only channel_values. Fail closed if the resulting structure is invalid.
+        safe_checkpoint = _sanitize_value(dict(checkpoint))
+        if not isinstance(safe_checkpoint, dict) or "id" not in safe_checkpoint:
+            raise CheckpointIntegrityError("Checkpoint failed safe sanitization.")
+        try:
+            cp_type, cp_blob = self.serde.dumps_typed(safe_checkpoint)
+            safe_meta = _scrub_metadata(dict(get_checkpoint_metadata(config, metadata)))
+            meta_type, meta_blob = self.serde.dumps_typed(safe_meta)
+        except CheckpointIntegrityError:
+            raise
+        except Exception as exc:
+            raise CheckpointIntegrityError("Failed to serialize sanitized checkpoint.") from exc
 
         with self._lock, self._session_factory() as db:
             # Verify optional task foreign key exists to prevent orphan FK errors
@@ -341,8 +429,13 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
         with self._lock, self._session_factory() as db:
             for idx, (channel, value) in enumerate(writes):
                 mapped_idx = WRITES_IDX_MAP.get(channel, idx)
-                safe_value = _sanitize_value(value)
-                write_type, write_blob = self.serde.dumps_typed(safe_value)
+                safe_value = (
+                    _REDACTED_SECRET_MARKER if _is_secret_key(channel) else _sanitize_value(value)
+                )
+                try:
+                    write_type, write_blob = self.serde.dumps_typed(safe_value)
+                except Exception as exc:
+                    raise CheckpointIntegrityError("Failed to serialize sanitized checkpoint write.") from exc
                 existing = db.execute(
                     select(LangGraphCheckpointWrite).where(
                         and_(

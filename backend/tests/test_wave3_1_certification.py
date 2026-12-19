@@ -168,8 +168,10 @@ def test_adv_10_valid_excerpt_followed_by_malicious_instructions() -> None:
 def test_excerpt_integrity_distinguishes_exact_normalized_approximate_unverified() -> None:
     src = "PostgreSQL 16  does NOT support automatic quantum indexing in 2026."
     assert match_excerpt_in_source("PostgreSQL 16  does NOT support", src)[0] == "exact"
-    assert match_excerpt_in_source("postgresql 16 does not support", src)[0] == "normalized"
-    # Whitespace-only difference -> normalized (verified)
+    # Whitespace-only difference with preserved case -> normalized (verified)
+    assert match_excerpt_in_source("PostgreSQL 16 does NOT support", src)[0] == "normalized"
+    # Wave 4.3: case-altered quotes MUST NOT pass as normalized (protects technical tokens/acronyms)
+    assert match_excerpt_in_source("postgresql 16 does not support", src)[0] != "normalized"
     assert verify_excerpt_in_source("PostgreSQL 16 does NOT support", src)[0] is True
     # Changed negation -> MUST be unverified!
     assert match_excerpt_in_source("PostgreSQL 16 does support automatic quantum indexing in 2026.", src)[0] == "unverified"

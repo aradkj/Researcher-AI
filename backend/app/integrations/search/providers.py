@@ -268,8 +268,24 @@ def _unwrap_duckduckgo_url(href: str) -> str:
 
 
 def _simplify_query(query: str, max_words: int = 6) -> str:
-    """Shorten a verbose natural-language query into a clean keyword query."""
-    cleaned = query.replace(":", " ").replace(",", " ").replace(";", " ").replace("?", " ")
+    """Shorten a verbose Latin query into keywords while preserving Persian/non-Latin queries intact.
+
+    Never applies English stopword removal or destructive truncation to Persian/Arabic-script queries.
+    """
+    cleaned = (
+        query.replace(":", " ")
+        .replace(",", " ")
+        .replace(";", " ")
+        .replace("?", " ")
+        .replace("؟", " ")
+        .replace("،", " ")
+    )
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return ""
+    # Preserve Persian / Arabic-script / non-Latin queries without English stopword stripping
+    if any("\u0600" <= ch <= "\u06ff" or ord(ch) > 0x024f for ch in cleaned):
+        return cleaned
     stop = {
         "the", "and", "for", "with", "from", "into", "about", "what", "how", "are",
         "does", "that", "their", "between", "on", "in", "of", "to", "a", "an",

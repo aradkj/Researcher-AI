@@ -40,6 +40,21 @@ def make_report_generation_node(deps: ResearchGraphDeps):
             duplicate_findings_removed=int(state.get("duplicate_findings_removed", 0)),
             truncated_sources_count=int(state.get("truncated_sources_count", 0)),
             extraction_failures=list(state.get("extraction_failures", [])),
+            question_language=str(state.get("question_language", "unknown")),
+            original_question=str(state.get("raw_question", "")),
+            query_metadata=[dict(q) for q in state.get("executed_query_metadata", [])],
+            source_language_summary=dict(state.get("source_language_summary") or {}),
+            english_only_for_persian_question=bool(state.get("english_only_for_persian_question", False)),
+            quote_metrics={
+                "verbatim_exact_quotes_count": int(state.get("verbatim_exact_quotes_count", 0)),
+                "normalized_quotes_count": int(state.get("normalized_quotes_count", 0)),
+                "verified_quotes_count": int(state.get("verified_quotes_count", 0)),
+                "exact_quotes_count": int(state.get("exact_quotes_count", 0)),
+                "approximate_quotes_count": int(state.get("approximate_quotes_count", 0)),
+                "rejected_quotes_count": int(state.get("rejected_quotes_count", 0)),
+                "excerpt_retries": int(state.get("excerpt_retries", 0)),
+                "excerpt_retry_succeeded": int(state.get("excerpt_retry_succeeded", 0)),
+            },
         )
         ev = await notify(
             deps,

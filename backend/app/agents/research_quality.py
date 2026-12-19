@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core.security import extract_domain
+from app.core.security import canonicalize_url, extract_domain, extract_registrable_domain
 
 VerificationStatus = Literal[
     "supported",
@@ -116,6 +116,9 @@ class ConfidenceBreakdown(BaseModel):
     components: dict[str, float] = Field(default_factory=dict)
     penalties: dict[str, float] = Field(default_factory=dict)
     independent_domains: int = 0
+    unique_source_urls: int = 0
+    unique_hostnames: int = 0
+    unique_registrable_domains: int = 0
     total_claims: int = 0
     supported_claims: int = 0
     partial_claims: int = 0
@@ -210,10 +213,14 @@ def chunk_source_text(
 # ---------------------------------------------------------------------------
 
 
-def _norm_for_match(text: str) -> str:
-    # Normalize pure formatting variants ONLY (never alter meaning, negation, numbers, or units):
-    # - Persian/Arabic presentation variants (ye/ke/ZWNJ)
-    # - Typographic smart quotes, non-breaking space, soft hyphen
+def _norm_for_quote_match(text: str) -> str:
+    """Case-PRESERVING normalization for quote recoverability ONLY.
+
+    Normalizes pure formatting/orthographic variants (ZWNJ, NBSP, soft hyphen,
+    Arabic Presentation yeh/kaf, typographic smart quotes, collapsed whitespace)
+    without lowercasing so case-sensitive technical tokens (`TLS`, `FooBar`,
+    `MAX_RETRY`) cannot pass as normalized quotations when altered.
+    """
     normalized = (
         (text or "")
         .replace("\u200c", " ")
@@ -226,7 +233,12 @@ def _norm_for_match(text: str) -> str:
         .replace("\u201c", '"')
         .replace("\u201d", '"')
     )
-    return re.sub(r"\s+", " ", normalized.strip().lower())
+    return re.sub(r"\s+", " ", normalized.strip())
+
+
+def _norm_for_match(text: str) -> str:
+    """Lowercased normalization for lexical similarity, negation, hedging, and dedup."""
+    return _norm_for_quote_match(text).lower()
 
 
 def content_tokens(text: str) -> set[str]:
@@ -277,8 +289,8 @@ def match_excerpt_in_source(excerpt: str, source_text: str) -> tuple[ExcerptMatc
     """Classify excerpt recoverability without presenting approximate matches as exact quotes.
 
     Returns `(match_status, location)` where `match_status` is one of:
-    - `exact`: verbatim case-sensitive substring match
-    - `normalized`: substring match after whitespace/case/Unicode-variant normalization
+    - `exact`: verbatim case-sensitive character-preserving substring match
+    - `normalized`: case-preserving substring match after whitespace/typographic/Arabic-variant normalization
     - `approximate`: high token overlap with matching polarity and numbers (NOT verbatim!)
     - `unverified`: could not be recovered reliably from source text
     """
@@ -290,11 +302,13 @@ def match_excerpt_in_source(excerpt: str, source_text: str) -> tuple[ExcerptMatc
     if raw_idx >= 0:
         return "exact", f"char:{raw_idx}-{raw_idx + len(ex_raw)}"
 
-    ex_norm = _norm_for_match(ex_raw)
-    src_norm = _norm_for_match(src_raw)
-    idx = src_norm.find(ex_norm)
+    ex_qnorm = _norm_for_quote_match(ex_raw)
+    src_qnorm = _norm_for_quote_match(src_raw)
+    idx = src_qnorm.find(ex_qnorm)
     if idx >= 0:
-        return "normalized", f"char:{idx}-{idx + len(ex_norm)}"
+        return "normalized", f"char:{idx}-{idx + len(ex_qnorm)}"
+
+    src_norm = _norm_for_match(src_raw)
 
     # Approximate match requires matching negation AND matching numbers/units so altered quotes fail!
     ex_tokens = content_tokens(ex_raw)
@@ -886,17 +900,35 @@ def calibrate_confidence(
     contradicted = sum(1 for v in verification_results if v.verification_status == "contradicted")
     unverifiable = sum(1 for v in verification_results if v.verification_status == "unverifiable")
 
-    # Count unique independent domains across supporting sources (NOT raw page count)
-    domains: set[str] = set()
+    # Count unique canonical URLs, unique hostnames, and unique PSL registrable domains.
+    # Registrable domains (eTLD+1) are used as a domain-level independence proxy (NOT proof
+    # of distinct publishers/organizations). Duplicate URLs and same-domain subdomains never
+    # inflate corroboration.
+    unique_urls: set[str] = set()
+    hostnames: set[str] = set()
+    registrable_domains: set[str] = set()
     for f in findings:
         urls = list(f.get("supporting_source_urls") or [])
         if f.get("source_url"):
             urls.append(str(f["source_url"]))
         for u in urls:
-            d = extract_domain(str(u))
-            if d:
-                domains.add(d)
-    independent_domains = len(domains)
+            raw_u = str(u).strip()
+            if not raw_u:
+                continue
+            try:
+                unique_urls.add(canonicalize_url(raw_u))
+            except Exception:
+                unique_urls.add(raw_u)
+            h = extract_domain(raw_u)
+            if h:
+                hostnames.add(h)
+            reg = extract_registrable_domain(raw_u)
+            if reg:
+                registrable_domains.add(reg)
+    unique_source_urls = len(unique_urls)
+    unique_hostnames = len(hostnames)
+    unique_registrable_domains = len(registrable_domains)
+    independent_domains = unique_registrable_domains
 
     # Components
     denom = max(1, total_claims)
@@ -956,7 +988,10 @@ def calibrate_confidence(
     level = classify_confidence(score)
     explanation = (
         f"{level.upper()} ({score:.2f}): support={supported}/{denom} full, {partial} partial, "
-        f"{unsupported} unsupported, {contradicted} contradicted across {independent_domains} independent domain(s)."
+        f"{unsupported} unsupported, {contradicted} contradicted across "
+        f"{unique_registrable_domains} registrable domain(s) "
+        f"({unique_hostnames} hostname(s), {unique_source_urls} unique URL(s); "
+        "domain-level proxy, not verified publisher independence)."
     )
     return ConfidenceBreakdown(
         score=score,
@@ -968,6 +1003,9 @@ def calibrate_confidence(
         },
         penalties=penalties,
         independent_domains=independent_domains,
+        unique_source_urls=unique_source_urls,
+        unique_hostnames=unique_hostnames,
+        unique_registrable_domains=unique_registrable_domains,
         total_claims=total_claims,
         supported_claims=supported,
         partial_claims=partial,

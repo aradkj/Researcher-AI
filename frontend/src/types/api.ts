@@ -39,6 +39,30 @@ export interface ReportSummary {
   generated_at: string;
 }
 
+export interface ExtractionMetrics {
+  duplicate_findings_removed?: number;
+  truncated_sources_count?: number;
+  extraction_failures?: string[];
+  verbatim_exact_quotes_count?: number;
+  normalized_quotes_count?: number;
+  verified_quotes_count?: number;
+  /** @deprecated Legacy alias for verified_quotes_count (exact + normalized). */
+  exact_quotes_count?: number;
+  approximate_quotes_count?: number;
+  rejected_quotes_count?: number;
+  excerpt_retries?: number;
+  excerpt_retry_succeeded?: number;
+}
+
+export interface QueryMetadataItem {
+  query: string;
+  language: "fa" | "en" | "mixed" | "unknown" | string;
+  origin: "original" | "original_variant" | "english_equivalent" | "follow_up" | string;
+  subquestion: string;
+  provider: string;
+  outcome: string;
+}
+
 export interface ReportDetail extends ReportSummary {
   methodology: string;
   markdown_content: string;
