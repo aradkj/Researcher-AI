@@ -63,7 +63,7 @@ async def test_graph_iterates_on_gap_and_filters_fabricated_urls() -> None:
                     {
                         "subquestion": "What is HNSW recall?",
                         "claim": "HNSW achieves high recall with low query latency.",
-                        "evidence_excerpt": "HNSW graphs deliver fast approximate search.",
+                        "evidence_excerpt": "HNSW provides high recall approximate nearest neighbor search.",
                         "source_url": "https://example.org/hnsw",
                         "claim_type": "fact",
                         "confidence": 0.85,

@@ -211,8 +211,21 @@ def chunk_source_text(
 
 
 def _norm_for_match(text: str) -> str:
-    # Normalize Persian/Arabic presentation variants (ye/ke) and collapse whitespace + lowercase
-    normalized = (text or "").replace("\u200c", " ").replace("ي", "ی").replace("ك", "ک")
+    # Normalize pure formatting variants ONLY (never alter meaning, negation, numbers, or units):
+    # - Persian/Arabic presentation variants (ye/ke/ZWNJ)
+    # - Typographic smart quotes, non-breaking space, soft hyphen
+    normalized = (
+        (text or "")
+        .replace("\u200c", " ")
+        .replace("\xa0", " ")
+        .replace("\xad", "")
+        .replace("ي", "ی")
+        .replace("ك", "ک")
+        .replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
     return re.sub(r"\s+", " ", normalized.strip().lower())
 
 

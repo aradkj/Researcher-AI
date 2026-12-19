@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from app.agents.nodes.common import (
     ExtractionOutput,
+    QuoteRetryOutput,
     ResearchGraphDeps,
     call_llm_json,
     normalize_whitespace,
@@ -17,9 +18,15 @@ from app.agents.nodes.common import (
     stable_id,
     utc_iso,
 )
-from app.agents.prompts.templates import build_evidence_extraction_prompt, wrap_untrusted_sources
+from app.agents.prompts.templates import (
+    build_evidence_extraction_prompt,
+    build_exact_quote_retry_prompt,
+    wrap_untrusted_sources,
+)
 from app.agents.research_quality import (
+    SourceChunk,
     chunk_source_text,
+    content_tokens,
     deduplicate_findings,
     extract_dates_and_years,
     extract_entities,
@@ -28,6 +35,18 @@ from app.agents.research_quality import (
 )
 from app.agents.state import CollectedSource, EvidenceItem, ExtractedFinding, ResearchGraphState
 from app.core.security import canonicalize_url
+
+_MAX_EXCERPT_RETRIES_PER_SOURCE = 3
+
+
+def _select_best_chunk(claim: str, chunks: list[SourceChunk]) -> SourceChunk:
+    """Pick the single chunk from this source with highest token overlap with `claim`."""
+    if len(chunks) <= 1:
+        return chunks[0]
+    claim_toks = content_tokens(claim)
+    if not claim_toks:
+        return chunks[0]
+    return max(chunks, key=lambda c: len(claim_toks & content_tokens(c.text)))
 
 
 def make_evidence_extraction_node(deps: ResearchGraphDeps):
@@ -62,6 +81,11 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
         seen_evidence_ids = {str(e.get("evidence_id", "")) for e in existing_evidence if e.get("evidence_id")}
         extraction_failures: list[str] = list(state.get("extraction_failures", []))
         truncated_count = int(state.get("truncated_sources_count", 0))
+        excerpt_retries = int(state.get("excerpt_retries", 0))
+        excerpt_retry_succeeded = int(state.get("excerpt_retry_succeeded", 0))
+        exact_quotes_count = int(state.get("exact_quotes_count", 0))
+        approximate_quotes_count = int(state.get("approximate_quotes_count", 0))
+        rejected_quotes_count = int(state.get("rejected_quotes_count", 0))
         events_out = list(state.get("events", []))
         added_findings_total = 0
 
@@ -145,6 +169,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                         valid_urls.add(canonicalize_url(str(candidate)))
 
             extracted_for_source = 0
+            retries_for_source = 0
             for raw_f in validated.findings:
                 cited = raw_f.source_url.strip()
                 cited_ok = cited in valid_urls
@@ -167,8 +192,56 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                             match_type = chk_type
                             excerpt_loc = chk_loc
                             break
+
+                # At most ONE bounded targeted retry when initial quote is missing/paraphrased/unverified
+                if (
+                    match_type not in {"exact", "normalized"}
+                    and chunks
+                    and retries_for_source < _MAX_EXCERPT_RETRIES_PER_SOURCE
+                    and not should_abort(state, deps)
+                ):
+                    target_chunk = _select_best_chunk(claim, chunks)
+                    retries_for_source += 1
+                    excerpt_retries += 1
+                    chunk_block, _retry_nonce = wrap_untrusted_sources(
+                        [
+                            {
+                                "title": source.get("title", src_url),
+                                "url": source.get("url") or src_url,
+                                "published_date": source.get("published_date"),
+                                "author": source.get("author"),
+                                "extracted_content": target_chunk.text,
+                            }
+                        ],
+                        max_content_chars=max(len(target_chunk.text), deps.chunk_size),
+                    )
+                    retry_prompt = build_exact_quote_retry_prompt(claim, chunk_block)
+                    try:
+                        retry_raw = await call_llm_json(
+                            deps, state["model_name"], retry_prompt, temperature=0.0
+                        )
+                        retry_valid = QuoteRetryOutput.model_validate(retry_raw)
+                        if retry_valid.found and retry_valid.exact_quote.strip():
+                            candidate_q = retry_valid.exact_quote.strip()[:600]
+                            r_type, r_loc = match_excerpt_in_source(candidate_q, target_chunk.text)
+                            if r_type in {"exact", "normalized"}:
+                                excerpt = candidate_q
+                                match_type = r_type
+                                excerpt_loc = r_loc
+                                matched_chunk_id = target_chunk.chunk_id
+                                excerpt_retry_succeeded += 1
+                    except Exception:
+                        # Retry failure fails closed cleanly without breaking extraction
+                        pass
+
                 # Only exact/normalized substring matches count as verified excerpts (NEVER approximate!)
                 excerpt_verified = match_type in {"exact", "normalized"}
+                if excerpt_verified:
+                    exact_quotes_count += 1
+                elif match_type == "approximate":
+                    approximate_quotes_count += 1
+                else:
+                    rejected_quotes_count += 1
 
                 ev_id = stable_id("ev", src_id, matched_chunk_id or "0", claim.lower()[:120])
                 numbers_fmt = [f"{v}{u}" for v, u in extract_numbers_and_units(f"{claim} {excerpt}")]
@@ -277,6 +350,11 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                 "duplicates_removed": removed_now,
                 "truncated_sources": truncated_count,
                 "evidence_items": len(existing_evidence),
+                "excerpt_retries": excerpt_retries,
+                "excerpt_retry_succeeded": excerpt_retry_succeeded,
+                "exact_quotes_count": exact_quotes_count,
+                "approximate_quotes_count": approximate_quotes_count,
+                "rejected_quotes_count": rejected_quotes_count,
             },
         )
         events_out.append(ev)
@@ -288,6 +366,11 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             "duplicate_findings_removed": total_removed,
             "truncated_sources_count": truncated_count,
             "extraction_failures": extraction_failures,
+            "excerpt_retries": excerpt_retries,
+            "excerpt_retry_succeeded": excerpt_retry_succeeded,
+            "exact_quotes_count": exact_quotes_count,
+            "approximate_quotes_count": approximate_quotes_count,
+            "rejected_quotes_count": rejected_quotes_count,
             "current_stage": "evidence_extraction",
             "progress": 64,
             "stage_history": [*state.get("stage_history", []), "evidence_extraction"],

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
@@ -33,7 +34,53 @@ logger = get_logger(__name__)
 SessionFactory = Callable[[], AbstractContextManager[Session]]
 
 # Metadata/state keys that must never be persisted into checkpoint payloads
-_SECRET_KEY_MARKERS = ("api_key", "password", "secret", "token", "credential", "authorization")
+_SECRET_KEY_MARKERS = (
+    "api_key",
+    "password",
+    "secret",
+    "token",
+    "credential",
+    "authorization",
+    "cookie",
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?:bearer\s+[A-Za-z0-9._\-]{16,}|sk-[A-Za-z0-9]{16,}|tvly-[A-Za-z0-9]{16,}|BSA[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|(?:api[_-]?key|password|secret)\s*[:=]\s*\S{6,})",
+    re.IGNORECASE,
+)
+
+
+def _validate_identifier(value: str, field_name: str) -> str:
+    clean = str(value or "")
+    if "\x00" in clean or len(clean) > 120:
+        raise CheckpointIntegrityError(f"Invalid {field_name} format.")
+    if field_name == "thread_id" and not clean.strip():
+        raise CheckpointIntegrityError("thread_id must not be empty.")
+    return clean
+
+
+def _sanitize_value(value: Any, _depth: int = 0) -> Any:
+    """Recursively scrub secret keys and credential-like strings while preserving structure."""
+    if _depth > 8:
+        return value
+    if isinstance(value, str):
+        return _SECRET_VALUE_RE.sub("[REDACTED_SECRET]", value)
+    if isinstance(value, dict):
+        sanitized: dict[Any, Any] = {}
+        for k, v in value.items():
+            if any(marker in str(k).lower() for marker in _SECRET_KEY_MARKERS):
+                continue
+            sanitized[k] = _sanitize_value(v, _depth + 1)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_value(item, _depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_value(item, _depth + 1) for item in value)
+    return value
+
+
+def _scrub_metadata(meta: dict[str, Any]) -> dict[str, Any]:
+    """Remove secret-like keys and credential values before checkpoint serialization."""
+    return dict(_sanitize_value(meta))
 
 
 class CheckpointIntegrityError(RuntimeError):
@@ -60,16 +107,6 @@ def _extract_task_id_from_thread(thread_id: str) -> str | None:
         candidate = thread_id[len("task-") : thread_id.index(marker)]
         return candidate[:36] if len(candidate) == 36 else None
     return None
-
-
-def _scrub_metadata(meta: dict[str, Any]) -> dict[str, Any]:
-    """Remove secret-like keys before checkpoint serialization."""
-    cleaned: dict[str, Any] = {}
-    for k, v in meta.items():
-        if any(marker in str(k).lower() for marker in _SECRET_KEY_MARKERS):
-            continue
-        cleaned[k] = v
-    return cleaned
 
 
 class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
@@ -229,13 +266,16 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
     ) -> RunnableConfig:
         del new_versions
         configurable = config.get("configurable", {})
-        thread_id = str(configurable["thread_id"])
-        checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
+        thread_id = _validate_identifier(str(configurable.get("thread_id", "")), "thread_id")
+        checkpoint_ns = _validate_identifier(str(configurable.get("checkpoint_ns", "")), "checkpoint_ns")
         parent_id = configurable.get("checkpoint_id")
-        checkpoint_id = str(checkpoint["id"])
+        checkpoint_id = _validate_identifier(str(checkpoint["id"]), "checkpoint_id")
         explicit_task_id = configurable.get("research_task_id") or _extract_task_id_from_thread(thread_id)
 
-        cp_type, cp_blob = self.serde.dumps_typed(checkpoint)
+        safe_checkpoint = dict(checkpoint)
+        if "channel_values" in safe_checkpoint and isinstance(safe_checkpoint["channel_values"], dict):
+            safe_checkpoint["channel_values"] = _sanitize_value(safe_checkpoint["channel_values"])
+        cp_type, cp_blob = self.serde.dumps_typed(safe_checkpoint)
         safe_meta = _scrub_metadata(dict(get_checkpoint_metadata(config, metadata)))
         meta_type, meta_blob = self.serde.dumps_typed(safe_meta)
 
@@ -294,14 +334,15 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
         task_path: str = "",
     ) -> None:
         configurable = config.get("configurable", {})
-        thread_id = str(configurable["thread_id"])
-        checkpoint_ns = str(configurable.get("checkpoint_ns", ""))
-        checkpoint_id = str(configurable["checkpoint_id"])
+        thread_id = _validate_identifier(str(configurable.get("thread_id", "")), "thread_id")
+        checkpoint_ns = _validate_identifier(str(configurable.get("checkpoint_ns", "")), "checkpoint_ns")
+        checkpoint_id = _validate_identifier(str(configurable.get("checkpoint_id", "")), "checkpoint_id")
 
         with self._lock, self._session_factory() as db:
             for idx, (channel, value) in enumerate(writes):
                 mapped_idx = WRITES_IDX_MAP.get(channel, idx)
-                write_type, write_blob = self.serde.dumps_typed(value)
+                safe_value = _sanitize_value(value)
+                write_type, write_blob = self.serde.dumps_typed(safe_value)
                 existing = db.execute(
                     select(LangGraphCheckpointWrite).where(
                         and_(
@@ -440,6 +481,14 @@ def validate_checkpoint_for_resume(
                 reason="No persisted checkpoint exists for this task.",
             )
         thread_id, cp_id = latest
+        embedded_task_id = _extract_task_id_from_thread(thread_id)
+        if embedded_task_id is not None and embedded_task_id != task_id:
+            return CheckpointRecoveryDecision(
+                resumable=False,
+                reason="Checkpoint thread identity does not match the requested task.",
+                thread_id=thread_id,
+                checkpoint_id=cp_id,
+            )
 
     try:
         tup = checkpointer.get_tuple(

@@ -421,7 +421,13 @@ async def fetch_and_extract_source_metadata(
             for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside", "svg"]):
                 tag.decompose()
             main = soup.find("main") or soup.find("article") or soup.body or soup
-            text = re.sub(r"\s+", " ", main.get_text(" ", strip=True)).strip()[:4000]
+            raw_joined = main.get_text(" ", strip=True)
+            # Remove spurious inline-tag whitespace inserted by get_text(" ") around punctuation/possessives
+            cleaned = re.sub(r"\s+", " ", raw_joined).strip()
+            cleaned = re.sub(r"\s+([,.;:!?%)\]])", r"\1", cleaned)
+            cleaned = re.sub(r"([(\[])\s+", r"\1", cleaned)
+            cleaned = re.sub(r"\s+(['’](?:s|t|re|ve|ll|d|m))\b", r"\1", cleaned)
+            text = cleaned[:12000]
         else:
             text = re.sub(r"\s+", " ", decoded).strip()[:4000]
 

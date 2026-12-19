@@ -52,6 +52,11 @@ class ExtractionOutput(_StrictLLMBase):
     source_summaries: dict[str, str] = Field(default_factory=dict)
 
 
+class QuoteRetryOutput(_StrictLLMBase):
+    exact_quote: str = ""
+    found: bool = False
+
+
 class EvaluationOutput(_StrictLLMBase):
     contradictions: list[str] = Field(default_factory=list)
     gaps: list[str] = Field(default_factory=list)

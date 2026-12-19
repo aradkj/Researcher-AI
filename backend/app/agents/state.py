@@ -134,6 +134,11 @@ class ResearchGraphState(TypedDict, total=False):
     duplicate_findings_removed: int
     truncated_sources_count: int
     extraction_failures: list[str]
+    excerpt_retries: int
+    excerpt_retry_succeeded: int
+    exact_quotes_count: int
+    approximate_quotes_count: int
+    rejected_quotes_count: int
 
     # Synthesis & report outputs
     executive_summary: str
