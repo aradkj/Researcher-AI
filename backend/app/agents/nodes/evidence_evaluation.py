@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from app.agents.multilingual import (
+    classify_query_origin,
+    detect_language,
+    normalize_query_text,
+)
 from app.agents.nodes.common import ResearchGraphDeps, call_llm_json, notify, should_abort
 from app.agents.prompts.templates import build_evaluation_prompt
 from app.agents.research_quality import VerificationResult, calibrate_confidence
@@ -107,7 +112,44 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             requires_freshness=requires_freshness,
         )
 
-        follow_up = [str(q).strip() for q in data.get("follow_up_queries", []) if str(q).strip()][:3]
+        raw_question = normalize_query_text(state.get("raw_question") or state.get("normalized_question", ""))
+        question_language = str(state.get("question_language") or "") or detect_language(raw_question)[0]
+        initial_planned_keys = {
+            normalize_query_text(str(q)).lower()
+            for q in (state.get("research_plan") or {}).get("planned_queries", [])
+            if str(q).strip()
+        }
+        follow_up: list[str] = []
+        follow_up_meta: list[dict[str, Any]] = []
+        seen_fu: set[str] = set()
+        for raw_q in data.get("follow_up_queries", []):
+            q = normalize_query_text(str(raw_q))
+            if not q or q.lower() in seen_fu:
+                continue
+            seen_fu.add(q.lower())
+            q_lang = detect_language(q)[0]
+            # Only queries NOT already in the initial research plan are genuine follow-ups
+            is_new_follow_up = q.lower() not in initial_planned_keys
+            origin = classify_query_origin(
+                q,
+                raw_question=raw_question,
+                question_language=question_language,
+                query_language=q_lang,
+                is_follow_up=is_new_follow_up,
+            )
+            follow_up.append(q)
+            follow_up_meta.append(
+                {
+                    "query": q,
+                    "language": q_lang,
+                    "origin": origin,
+                    "source_stage": "evidence_evaluation" if is_new_follow_up else "research_planning",
+                    "subquestion": "",
+                    "provider": deps.search_provider.name,
+                }
+            )
+            if len(follow_up) >= 3:
+                break
         needs_more = bool(data.get("needs_more_research", False)) or (bool(gaps) and len(findings) < 3)
 
         ev = await notify(
@@ -130,6 +172,7 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             "confidence_score": breakdown.score,
             "confidence_breakdown": breakdown.model_dump(),
             "pending_queries": follow_up,
+            "pending_query_metadata": follow_up_meta,
             "needs_more_research": needs_more,
             "current_stage": "evidence_evaluation",
             "progress": 72,

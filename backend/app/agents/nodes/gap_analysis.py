@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.agents.multilingual import normalize_query_text
 from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort
 from app.agents.state import ResearchGraphState
 
@@ -16,9 +17,15 @@ def make_gap_analysis_node(deps: ResearchGraphDeps):
         max_iter = max(1, int(state.get("max_iterations", 2)))
         searches_done = int(state.get("searches_executed", 0))
         max_searches = max(1, int(state.get("max_searches", 12)))
-        pending = list(state.get("pending_queries", []))
-        executed_lower = {q.lower() for q in state.get("executed_queries", [])}
+        pending = [normalize_query_text(str(q)) for q in state.get("pending_queries", []) if str(q).strip()]
+        executed_lower = {normalize_query_text(str(q)).lower() for q in state.get("executed_queries", [])}
         new_queries = [q for q in pending if q.lower() not in executed_lower]
+        new_keys = {q.lower() for q in new_queries}
+        pending_meta = [
+            dict(m)
+            for m in state.get("pending_query_metadata", [])
+            if isinstance(m, dict) and normalize_query_text(str(m.get("query", ""))).lower() in new_keys
+        ]
 
         can_loop = (
             bool(state.get("needs_more_research", False))
@@ -42,6 +49,7 @@ def make_gap_analysis_node(deps: ResearchGraphDeps):
         return {
             "needs_more_research": can_loop,
             "pending_queries": new_queries if can_loop else [],
+            "pending_query_metadata": pending_meta if can_loop else [],
             "current_stage": "gap_analysis",
             "progress": 78,
             "stage_history": [*state.get("stage_history", []), "gap_analysis"],

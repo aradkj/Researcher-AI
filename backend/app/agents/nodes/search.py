@@ -17,6 +17,12 @@ def make_search_node(deps: ResearchGraphDeps):
         max_searches = max(1, int(state.get("max_searches", 12)))
         raw_question = normalize_query_text(state.get("raw_question") or state.get("normalized_question", ""))
         question_language = str(state.get("question_language") or "") or detect_language(raw_question)[0]
+        # Authoritative set of queries created during initial research planning
+        initial_planned_keys = {
+            normalize_query_text(str(q)).lower()
+            for q in (state.get("research_plan") or {}).get("planned_queries", [])
+            if str(q).strip()
+        }
         executed = list(state.get("executed_queries", []))
         executed_meta = list(state.get("executed_query_metadata", []))
         executed_meta_keys = {
@@ -70,13 +76,20 @@ def make_search_node(deps: ResearchGraphDeps):
             q_key = query.lower()
             q_meta = pending_meta_map.get(q_key, {})
             q_lang = detect_language(query)[0]
-            # Deterministically enforce query origin even if pending metadata was tampered with
+            # Authoritative follow-up signal (NEVER derived from `iteration > 1`):
+            # Only a query NOT in the initial research plan AND explicitly marked by
+            # `evidence_evaluation` (`source_stage == "evidence_evaluation"`) is a follow-up.
+            # Initial variants and English equivalents retain their provenance across iterations.
+            is_genuine_follow_up = (
+                q_key not in initial_planned_keys
+                and str(q_meta.get("source_stage") or "") == "evidence_evaluation"
+            )
             q_origin = classify_query_origin(
                 query,
                 raw_question=raw_question,
                 question_language=question_language,
                 query_language=q_lang,
-                is_follow_up=iteration > 1,
+                is_follow_up=is_genuine_follow_up,
             )
             q_subq = str(q_meta.get("subquestion") or "")
             outcome = "empty"
