@@ -6,9 +6,10 @@ from typing import Any
 
 from app.agents.multilingual import (
     QueryMetadata,
-    QueryOrigin,
+    classify_query_origin,
     dedupe_query_metadata,
     detect_language,
+    normalize_query_text,
 )
 from app.agents.nodes.common import (
     ResearchGraphDeps,
@@ -20,7 +21,14 @@ from app.agents.nodes.common import (
 from app.agents.prompts.templates import build_planning_prompt
 from app.agents.state import ResearchGraphState
 
-_VALID_ORIGINS = {"original", "original_variant", "english_equivalent", "follow_up"}
+
+def _unique_key_subquestion(
+    raw_meta: dict[str, Any] | None,
+    *,
+    default_subq: str,
+) -> str:
+    candidate = normalize_query_text(str((raw_meta or {}).get("subquestion") or ""))
+    return candidate or default_subq
 
 
 def make_planning_node(deps: ResearchGraphDeps):
@@ -31,7 +39,7 @@ def make_planning_node(deps: ResearchGraphDeps):
         depth = state.get("research_depth", "standard")
         initial_budget = 2 if depth == "quick" else (4 if depth == "standard" else min(6, max_searches))
         max_queries = max(1, min(initial_budget, max_searches))
-        raw_question = normalize_whitespace(state.get("raw_question") or state.get("normalized_question", ""))
+        raw_question = normalize_query_text(state.get("raw_question") or state.get("normalized_question", ""))
         question_language = str(state.get("question_language") or "") or detect_language(raw_question)[0]
         subquestions = list(state.get("subquestions", []))
         default_subq = subquestions[0] if subquestions else raw_question
@@ -50,51 +58,51 @@ def make_planning_node(deps: ResearchGraphDeps):
             data = {}
 
         raw_planned = [
-            normalize_whitespace(str(q)) for q in (data.get("planned_queries") or []) if str(q).strip()
+            normalize_query_text(str(q)) for q in (data.get("planned_queries") or []) if str(q).strip()
         ]
+        # Keep only FIRST valid metadata entry for queries that are actually in `raw_planned`;
+        # NEVER trust LLM-supplied `origin` labels and NEVER keep orphan metadata entries.
+        planned_keys = {q.lower() for q in raw_planned}
         meta_by_query: dict[str, dict[str, Any]] = {}
         for item in data.get("query_metadata") or []:
             if isinstance(item, dict) and str(item.get("query", "")).strip():
-                kq = normalize_whitespace(str(item["query"])).lower()
-                meta_by_query[kq] = item
+                kq = normalize_query_text(str(item["query"])).lower()
+                if kq in planned_keys and kq not in meta_by_query:
+                    meta_by_query[kq] = item
 
         candidates: list[QueryMetadata] = []
         is_persian = question_language in {"fa", "mixed"}
 
-        # For Persian/mixed questions, ALWAYS preserve and search the original Persian query first
-        # (unless the LLM already emitted an exact Persian query and budget is 1).
-        if is_persian and raw_question:
-            has_persian_in_llm = any(detect_language(q)[0] in {"fa", "mixed"} for q in raw_planned)
-            if not has_persian_in_llm:
-                candidates.append(
-                    QueryMetadata(
-                        query=raw_question,
-                        language="fa" if question_language == "fa" else "mixed",
-                        origin="original",
-                        subquestion=default_subq,
-                        provider=deps.search_provider.name,
-                    )
+        # INVARIANT (Wave 4.4): For Persian, mixed, and unknown-language questions, ALWAYS
+        # retain and prioritize the exact normalized user question FIRST whenever budget >= 1.
+        # A model-generated paraphrase or English translation can NEVER displace it.
+        if (is_persian or question_language == "unknown") and raw_question:
+            orig_lang = detect_language(raw_question)[0] if question_language == "unknown" else question_language
+            candidates.append(
+                QueryMetadata(
+                    query=raw_question,
+                    language=orig_lang,  # type: ignore[arg-type]
+                    origin="original",
+                    subquestion=default_subq,
+                    provider=deps.search_provider.name,
                 )
+            )
 
         for q in raw_planned:
             detected_lang, _conf, _method = detect_language(q)
-            llm_meta = meta_by_query.get(q.lower()) or {}
-            origin_raw = str(llm_meta.get("origin") or "").strip().lower()
-            origin: QueryOrigin
-            if origin_raw in _VALID_ORIGINS:
-                origin = origin_raw  # type: ignore[assignment]
-            elif is_persian and detected_lang == "en":
-                origin = "english_equivalent"
-            elif q.lower() == raw_question.lower():
-                origin = "original"
-            else:
-                origin = "original_variant"
-
             # Avoid generating unnecessary Persian queries for English questions
-            if not is_persian and detected_lang in {"fa"}:
+            if question_language == "en" and detected_lang == "fa":
                 continue
 
-            subq = str(llm_meta.get("subquestion") or default_subq)
+            # Deterministic origin classification — LLM `origin` is NEVER trusted
+            origin = classify_query_origin(
+                q,
+                raw_question=raw_question,
+                question_language=question_language,
+                query_language=detected_lang,
+                is_follow_up=False,
+            )
+            subq = _unique_key_subquestion(meta_by_query.get(q.lower()), default_subq=default_subq)
             candidates.append(
                 QueryMetadata(
                     query=q,

@@ -55,6 +55,7 @@ _MAX_SANITIZE_DEPTH = 8
 _REDACTED_DEPTH_MARKER = "[REDACTED_DEPTH_LIMIT]"
 _REDACTED_CYCLE_MARKER = "[REDACTED_CYCLE]"
 _REDACTED_SECRET_MARKER = "[REDACTED_SECRET]"
+_REDACTED_KEY_MARKER = "[REDACTED_KEY]"
 
 
 def _validate_identifier(value: str, field_name: str) -> str:
@@ -71,20 +72,44 @@ def _is_secret_key(key: Any) -> bool:
     return any(marker in lowered for marker in _SECRET_KEY_MARKERS)
 
 
+def _is_credential_pattern_key(key: Any) -> bool:
+    """Detect credential-like patterns inside dictionary keys (str or UTF-8 bytes)."""
+    if isinstance(key, str):
+        return bool(_SECRET_VALUE_RE.search(key))
+    if isinstance(key, (bytes, bytearray)):
+        try:
+            decoded = key.decode("utf-8")
+        except UnicodeDecodeError:
+            return True
+        return bool(_SECRET_VALUE_RE.search(decoded))
+    return False
+
+
+def _next_redacted_key(existing: dict[Any, Any]) -> str:
+    """Return a deterministic collision-free replacement key that never overwrites safe entries."""
+    if _REDACTED_KEY_MARKER not in existing:
+        return _REDACTED_KEY_MARKER
+    idx = 2
+    while f"[REDACTED_KEY_{idx}]" in existing:
+        idx += 1
+    return f"[REDACTED_KEY_{idx}]"
+
+
 def _sanitize_value(
     value: Any,
     _depth: int = 0,
     _seen: set[int] | None = None,
 ) -> Any:
-    """Recursively scrub secret keys and credential-like values, FAILING CLOSED at depth limit.
+    """Recursively scrub secret keys, credential-pattern keys, and credential values (fail-closed).
 
     Protection boundary:
     - Removes mapping entries whose keys contain known secret markers (`api_key`, `password`,
       `secret`, `token`, `credential`, `authorization`, `cookie`).
-    - Redacts credential-like string patterns (Bearer, `sk-`, `tvly-`, `BSA`, `gh*_`, `key=...`).
-    - Handles nested dicts, lists, tuples, sets, and UTF-8 bytes safely.
-    - Fails closed beyond `_MAX_SANITIZE_DEPTH` (replaces subtree with `_REDACTED_DEPTH_MARKER`)
-      and on cyclic containers (`_REDACTED_CYCLE_MARKER`).
+    - Replaces mapping keys matching credential-like patterns (Bearer, `sk-`, `tvly-`, `BSA`,
+      `gh*_`, `key=...`) with collision-safe `[REDACTED_KEY]` markers while still sanitizing values.
+    - Redacts credential-like string patterns in values and UTF-8 bytes.
+    - Fails closed beyond `_MAX_SANITIZE_DEPTH` (replaces subtree with `_REDACTED_DEPTH_MARKER`),
+      on cyclic containers (`_REDACTED_CYCLE_MARKER`), non-UTF-8 bytes, and opaque objects.
     - NOTE: Pattern-based redaction cannot detect every arbitrary unlabelled/high-entropy secret.
     """
     if value is None or isinstance(value, (bool, int, float)):
@@ -117,7 +142,13 @@ def _sanitize_value(
             for k, v in value.items():
                 if _is_secret_key(k):
                     continue
-                sanitized[k] = _sanitize_value(v, _depth + 1, seen)
+                if _is_credential_pattern_key(k):
+                    safe_k = _next_redacted_key(sanitized)
+                    sanitized[safe_k] = _sanitize_value(v, _depth + 1, seen)
+                else:
+                    # Also handle rare edge case where a pre-existing key collides with a redacted key
+                    target_k = _next_redacted_key(sanitized) if k in sanitized else k
+                    sanitized[target_k] = _sanitize_value(v, _depth + 1, seen)
             return sanitized
         finally:
             seen.discard(obj_id)
@@ -430,7 +461,9 @@ class SQLAlchemyCheckpointSaver(BaseCheckpointSaver[str]):
             for idx, (channel, value) in enumerate(writes):
                 mapped_idx = WRITES_IDX_MAP.get(channel, idx)
                 safe_value = (
-                    _REDACTED_SECRET_MARKER if _is_secret_key(channel) else _sanitize_value(value)
+                    _REDACTED_SECRET_MARKER
+                    if (_is_secret_key(channel) or _is_credential_pattern_key(channel))
+                    else _sanitize_value(value)
                 )
                 try:
                     write_type, write_blob = self.serde.dumps_typed(safe_value)

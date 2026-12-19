@@ -158,12 +158,38 @@ def summarize_source_languages(sources: list[dict[str, object]]) -> tuple[dict[s
     return counts, english_only
 
 
+def normalize_query_text(text: str) -> str:
+    """Normalize whitespace for deterministic query identity and provenance comparisons."""
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def classify_query_origin(
+    query: str,
+    *,
+    raw_question: str,
+    question_language: LanguageCode | str,
+    query_language: LanguageCode | str | None = None,
+    is_follow_up: bool = False,
+) -> QueryOrigin:
+    """Deterministically classify query provenance. NEVER trusts LLM-supplied origin labels."""
+    q_norm = normalize_query_text(query).lower()
+    raw_norm = normalize_query_text(raw_question).lower()
+    if q_norm and raw_norm and q_norm == raw_norm:
+        return "original"
+    if is_follow_up:
+        return "follow_up"
+    resolved_q_lang = query_language or detect_language(query)[0]
+    if question_language in {"fa", "mixed"} and resolved_q_lang == "en":
+        return "english_equivalent"
+    return "original_variant"
+
+
 def dedupe_query_metadata(entries: list[QueryMetadata], *, max_queries: int) -> list[QueryMetadata]:
     """Deduplicate query metadata entries case-insensitively while enforcing `max_queries`."""
     deduped: list[QueryMetadata] = []
     seen: set[str] = set()
     for entry in entries:
-        q = re.sub(r"\s+", " ", entry.query).strip()
+        q = normalize_query_text(entry.query)
         if not q:
             continue
         key = q.lower()

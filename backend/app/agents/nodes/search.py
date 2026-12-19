@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.agents.multilingual import detect_language
+from app.agents.multilingual import classify_query_origin, detect_language, normalize_query_text
 from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort
 from app.agents.state import ResearchGraphState
 
@@ -15,15 +15,27 @@ def make_search_node(deps: ResearchGraphDeps):
             return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
         iteration = int(state.get("iteration", 0)) + 1
         max_searches = max(1, int(state.get("max_searches", 12)))
+        raw_question = normalize_query_text(state.get("raw_question") or state.get("normalized_question", ""))
+        question_language = str(state.get("question_language") or "") or detect_language(raw_question)[0]
         executed = list(state.get("executed_queries", []))
         executed_meta = list(state.get("executed_query_metadata", []))
-        pending_meta_map: dict[str, dict[str, Any]] = {
-            str(m.get("query", "")).strip().lower(): dict(m)
-            for m in state.get("pending_query_metadata", [])
+        executed_meta_keys = {
+            normalize_query_text(str(m.get("query", ""))).lower()
+            for m in executed_meta
             if isinstance(m, dict) and str(m.get("query", "")).strip()
         }
-        executed_set = {q.lower() for q in executed}
-        pending = [q for q in state.get("pending_queries", []) if q.lower() not in executed_set]
+        pending_meta_map: dict[str, dict[str, Any]] = {}
+        for m in state.get("pending_query_metadata", []):
+            if isinstance(m, dict) and str(m.get("query", "")).strip():
+                mk = normalize_query_text(str(m["query"])).lower()
+                if mk not in pending_meta_map:
+                    pending_meta_map[mk] = dict(m)
+        executed_set = {normalize_query_text(q).lower() for q in executed}
+        pending = [
+            normalize_query_text(q)
+            for q in state.get("pending_queries", [])
+            if normalize_query_text(q) and normalize_query_text(q).lower() not in executed_set
+        ]
         searches_done = int(state.get("searches_executed", 0))
         remaining = max(0, max_searches - searches_done)
         batch = pending[:remaining]
@@ -55,9 +67,17 @@ def make_search_node(deps: ResearchGraphDeps):
         for query in batch:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
-            q_meta = pending_meta_map.get(query.strip().lower(), {})
-            q_lang = str(q_meta.get("language") or "") or detect_language(query)[0]
-            q_origin = str(q_meta.get("origin") or ("follow_up" if iteration > 1 else "original_variant"))
+            q_key = query.lower()
+            q_meta = pending_meta_map.get(q_key, {})
+            q_lang = detect_language(query)[0]
+            # Deterministically enforce query origin even if pending metadata was tampered with
+            q_origin = classify_query_origin(
+                query,
+                raw_question=raw_question,
+                question_language=question_language,
+                query_language=q_lang,
+                is_follow_up=iteration > 1,
+            )
             q_subq = str(q_meta.get("subquestion") or "")
             outcome = "empty"
             try:
@@ -81,16 +101,18 @@ def make_search_node(deps: ResearchGraphDeps):
                 outcome = "error"
                 errors.append(f"Query '{query}' failed: {exc}")
             executed.append(query)
-            executed_meta.append(
-                {
-                    "query": query,
-                    "language": q_lang,
-                    "origin": q_origin,
-                    "subquestion": q_subq,
-                    "provider": deps.search_provider.name,
-                    "outcome": outcome,
-                }
-            )
+            if q_key not in executed_meta_keys:
+                executed_meta_keys.add(q_key)
+                executed_meta.append(
+                    {
+                        "query": query,
+                        "language": q_lang,
+                        "origin": q_origin,
+                        "subquestion": q_subq,
+                        "provider": deps.search_provider.name,
+                        "outcome": outcome,
+                    }
+                )
             searches_done += 1
 
         ev = await notify(
