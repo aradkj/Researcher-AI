@@ -32,19 +32,19 @@ def _safe_markdown_url(raw_url: str) -> str:
     return url
 
 HTML_TEMPLATE = """<!DOCTYPE html>
-<html lang="en">
+<html lang="{lang}" dir="{direction}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{title}</title>
   <style>
     body {{
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Tahoma, sans-serif;
       color: #1f2937;
       background: #f8fafc;
       margin: 0;
       padding: 24px;
-      line-height: 1.6;
+      line-height: 1.7;
     }}
     main {{
       max-width: 920px;
@@ -58,13 +58,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     h1 {{ color: #0f172a; margin-top: 0; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }}
     h2 {{ color: #1e3a8a; margin-top: 28px; }}
     table {{ border-collapse: collapse; width: 100%; margin: 16px 0; font-size: 14px; }}
-    th, td {{ border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; vertical-align: top; }}
+    th, td {{ border: 1px solid #cbd5e1; padding: 8px 10px; text-align: start; vertical-align: top; }}
     th {{ background: #f1f5f9; font-weight: 600; }}
-    code, pre {{ background: #f1f5f9; border-radius: 4px; padding: 2px 5px; font-size: 13px; }}
-    a {{ color: #2563eb; text-decoration: none; }}
+    code, pre {{ background: #f1f5f9; border-radius: 4px; padding: 2px 5px; font-size: 13px; direction: ltr; unicode-bidi: isolate; }}
+    a {{ color: #2563eb; text-decoration: none; unicode-bidi: plaintext; }}
     a:hover {{ text-decoration: underline; }}
     .meta {{ color: #64748b; font-size: 13px; margin-bottom: 20px; }}
-    blockquote {{ border-left: 4px solid #3b82f6; margin: 12px 0; padding: 6px 14px; color: #334155; background: #eff6ff; }}
+    blockquote {{ border-inline-start: 4px solid #3b82f6; margin: 12px 0; padding: 6px 14px; color: #334155; background: #eff6ff; }}
   </style>
 </head>
 <body>
@@ -113,6 +113,9 @@ def build_structured_report(
     stop_reason: str = "",
     research_outcome: str = "",
     completion_summary: str = "",
+    synthesis_validation: dict[str, Any] | None = None,
+    source_independence_summary: dict[str, Any] | None = None,
+    freshness_summary: dict[str, Any] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Build Markdown, safe HTML, and structured JSON report artifacts."""
     generated_at = datetime.now(UTC).isoformat()
@@ -189,6 +192,9 @@ def build_structured_report(
         "source_language_summary": lang_summary,
         "english_only_for_persian_question": english_only_for_persian_question,
         "synthesis_notes": synthesis_notes,
+        "synthesis_validation": dict(synthesis_validation or {}),
+        "source_independence_summary": dict(source_independence_summary or {}),
+        "freshness_summary": dict(freshness_summary or {}),
         "findings": findings,
         "findings_partition": {
             "established": established_findings,
@@ -338,6 +344,17 @@ def build_structured_report(
         for lim in limitations:
             md_lines.append(f"- {lim}")
         md_lines.append("")
+    synth_val = dict(synthesis_validation or {})
+    synth_warnings = list(synth_val.get("warnings") or [])
+    if synth_warnings:
+        md_lines.extend(
+            [
+                "### Synthesis Citation & Numeric Validation Notes",
+                "",
+                *[f"- {w}" for w in synth_warnings],
+                "",
+            ]
+        )
     if ext_failures or truncated_sources_count > 0 or has_omissions:
         md_lines.append("### Extraction Completeness Notes")
         md_lines.append("")
@@ -454,7 +471,12 @@ def build_structured_report(
         safe_markdown,
         extensions=["tables", "fenced_code", "nl2br"],
     )
+    is_fa = question_language == "fa"
+    html_lang = "fa" if is_fa else "en"
+    html_dir = "rtl" if is_fa else ("auto" if question_language == "mixed" else "ltr")
     html_content = HTML_TEMPLATE.format(
+        lang=html_lang,
+        direction=html_dir,
         title=html.escape(title),
         generated_at=html.escape(generated_at),
         confidence=html.escape(f"{confidence_level.upper()} ({confidence_score:.2f})"),

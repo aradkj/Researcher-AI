@@ -11,7 +11,8 @@ from app.agents.nodes.common import (
     notify,
     should_abort,
 )
-from app.agents.prompts.templates import build_synthesis_prompt
+from app.agents.prompts.templates import build_synthesis_prompt, wrap_untrusted_text
+from app.agents.research_quality import validate_synthesis_prose
 from app.agents.state import ResearchGraphState
 
 _MAX_SYNTHESIS_VERIFIED = 20
@@ -112,14 +113,17 @@ def make_synthesis_node(deps: ResearchGraphDeps):
                 sections.append(
                     f"- [{f.get('verification_status', 'unverifiable')}] {f.get('claim')} (source: {f.get('source_url')})"
                 )
-        findings_block = "\n".join(sections)
+        findings_block = wrap_untrusted_text("VERIFICATION_FINDINGS", "\n".join(sections))
+        safe_contradictions = [
+            wrap_untrusted_text("CONTRADICTIONS", "\n".join(state.get("contradictions", [])))
+        ] if state.get("contradictions") else []
 
         prompt = build_synthesis_prompt(
             state["normalized_question"],
             state.get("objective", ""),
             state.get("subquestions", []),
             findings_block,
-            state.get("contradictions", []),
+            safe_contradictions,
             state.get("gaps", []),
             state.get("limitations", []),
         )
@@ -134,10 +138,31 @@ def make_synthesis_node(deps: ResearchGraphDeps):
                 "Collected claims could not be verified directly against the retrieved source excerpts; "
                 "no definitive factual conclusion is established. " + exec_summary
             ).strip()
-        ev = await notify(deps, "synthesis", "info", "Synthesized cross-source research findings.", 86)
+        synthesis_validation = validate_synthesis_prose(
+            executive_summary=exec_summary,
+            synthesis_notes=notes,
+            key_takeaways=takeaways,
+            sources=[dict(s) for s in state.get("sources", [])],
+            evidence_items=[dict(e) for e in state.get("evidence_items", [])],
+            findings=[dict(f) for f in findings],
+        )
+        limitations = list(state.get("limitations", []))
+        for warn in synthesis_validation.get("warnings", []):
+            if warn not in limitations:
+                limitations.append(warn)
+        ev = await notify(
+            deps,
+            "synthesis",
+            "warning" if synthesis_validation.get("warnings") else "info",
+            "Synthesized cross-source research findings.",
+            86,
+            {"synthesis_validation_status": synthesis_validation.get("status", "ok")},
+        )
         return {
             "executive_summary": exec_summary,
             "synthesis_notes": notes,
+            "synthesis_validation": synthesis_validation,
+            "limitations": limitations,
             "truncation_metrics": truncation_metrics,
             "current_stage": "synthesis",
             "progress": 86,

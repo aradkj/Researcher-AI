@@ -113,6 +113,42 @@ def normalize_whitespace(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_ERROR_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}"), "Bearer ***REDACTED***"),
+    (
+        re.compile(
+            r"(?i)(authorization|x-subscription-token|x-api-key|cookie)\s*[:=]\s*[^\r\n;,]{4,}"
+        ),
+        r"\1: ***REDACTED***",
+    ),
+    (
+        re.compile(
+            r"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|key|secret|password|auth)=)[^&#\s]+"
+        ),
+        r"\1***REDACTED***",
+    ),
+    (
+        re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|tvly-[A-Za-z0-9_\-]{12,}|BSA[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_\-]{20,})"),
+        "***REDACTED***",
+    ),
+    (
+        re.compile(r"(?:[A-Za-z]:\\(?:[^\s\\/:*?\"<>|]+\\)+[^\s\\/:*?\"<>|]+|/(?:home|Users|var|etc|opt|srv|root)/[^\s\"']+)"),
+        "[path-redacted]",
+    ),
+)
+
+
+def sanitize_error_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Scrub API keys, bearer tokens, sensitive query params, headers, and local paths from errors."""
+    cleaned = str(text or "")
+    for secret in extra_secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "***REDACTED***")
+    for pattern, repl in _ERROR_SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned[:500]
+
+
 def stable_id(prefix: str, *parts: str) -> str:
     digest = hashlib.sha256("|".join(parts).encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"{prefix}-{digest}"
@@ -169,9 +205,21 @@ def resolve_stop_reason_and_outcome(
     if cancelled:
         reason = "cancelled"
         return reason, "cancelled", STOP_REASON_MESSAGES[reason]
-    if not provider_configured and findings_count == 0:
+    if not provider_configured:
         reason = "provider_unconfigured"
-        return reason, "failed", STOP_REASON_MESSAGES[reason]
+        if findings_count == 0:
+            return reason, "failed", STOP_REASON_MESSAGES[reason]
+        if supported_or_partial_count > 0:
+            return (
+                reason,
+                "partial",
+                "Research could not continue because no usable search provider is configured; previously collected supported findings were preserved.",
+            )
+        return (
+            reason,
+            "insufficient",
+            "Research stopped because no usable search provider is configured and existing findings could not be verified.",
+        )
     if has_search_errors and findings_count == 0:
         reason = "search_failed"
         return reason, "failed", STOP_REASON_MESSAGES[reason]

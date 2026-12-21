@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,6 +32,9 @@ STOPWORDS = frozenset(
         "than", "then", "also", "very", "more", "most", "such", "only", "each", "some",
         "when", "where", "which", "while", "whereas", "between", "under", "over", "both",
         "in", "on", "of", "to", "at", "by", "as", "an", "a", "it", "its", "or", "be",
+        "و", "در", "به", "از", "با", "برای", "که", "این", "آن", "را", "یک", "یا", "تا",
+        "بر", "روی", "هم", "نیز", "اما", "ولی", "اگر", "زیرا", "است", "هست", "هستند",
+        "بود", "شد", "می", "شود", "می‌شود", "میشود", "کند", "می‌کند", "میکند",
     }
 )
 NEGATION_WORDS = frozenset(
@@ -38,6 +43,9 @@ NEGATION_WORDS = frozenset(
         "dont", "isn", "isnt", "wasn", "wasnt", "aren", "arent", "won", "wont",
         "without", "lacks", "lack", "unsupported", "absent", "unable", "fails", "fail",
         "false", "unlikely", "impossible", "excluded", "disables", "disabled",
+        "نیست", "نیستند", "نمی‌شود", "نمیشود", "نخواهد", "نخواهند", "نمی‌کند", "نمیکند",
+        "ندارد", "ندارند", "بدون", "عدم", "فاقد", "هرگز", "هیچ", "نبود", "نشده", "نه",
+        "غیرممکن", "ناممکن",
     }
 )
 HEDGING_WORDS = frozenset(
@@ -45,24 +53,58 @@ HEDGING_WORDS = frozenset(
         "may", "might", "could", "possibly", "possible", "potential", "potentially",
         "appears", "appear", "likely", "suggests", "suggest", "suggested",
         "estimated", "estimate", "unclear", "perhaps", "tentative", "seem", "seems",
+        "احتمالاً", "احتمالا", "شاید", "تخمینی", "تقریباً", "تقریبا", "احتمال", "نامشخص",
     }
 )
+_PERSIAN_HEDGING_PHRASES_RE = re.compile(
+    r"(?:ممکن\s+است|به\s+نظر\s+می[\u200c ]?رسد|احتمال\s+دارد|گمان\s+می[\u200c ]?رود)"
+)
 CORRELATION_TERMS = frozenset(
-    {"correlated", "correlates", "correlation", "associated", "association", "linked", "coincides", "coincide"}
+    {
+        "correlated", "correlates", "correlation", "associated", "association",
+        "linked", "coincides", "coincide", "همبستگی", "مرتبط",
+    }
 )
 CAUSAL_TERMS = frozenset(
-    {"causes", "caused", "cause", "causing", "induces", "induce", "produces", "proves", "proven"}
+    {
+        "causes", "caused", "cause", "causing", "induces", "induce", "produces",
+        "proves", "proven", "باعث", "موجب", "سبب", "علت",
+    }
 )
-CAUSAL_PHRASE_RE = re.compile(r"\b(?:leads?\s+to|results?\s+in|due\s+to|drives?|triggers?)\b", re.IGNORECASE)
+CAUSAL_PHRASE_RE = re.compile(
+    r"(?:\b(?:leads?\s+to|results?\s+in|due\s+to|drives?|triggers?)\b|منجر\s+به|باعث\s+می[\u200c ]?شود)",
+    re.IGNORECASE,
+)
 CONDITIONAL_PHRASE_RE = re.compile(
-    r"\b(?:only\s+when|only\s+if|unless|provided\s+that|when\s+enabled|requires?|under\s+certain|conditionally|in\s+some\s+cases)\b",
+    r"(?:\b(?:only\s+when|only\s+if|unless|provided\s+that|when\s+enabled|requires?|under\s+certain|conditionally|in\s+some\s+cases)\b|فقط\s+اگر|تنها\s+در\s+صورتی|مگر\s+اینکه|در\s+صورت\s+فعال|در\s+برخی\s+موارد|مشروط\s+به)",
     re.IGNORECASE,
 )
 UNIVERSAL_TERMS = frozenset(
-    {"always", "every", "unconditionally", "guaranteed", "guarantees", "automatically", "universally"}
+    {
+        "always", "every", "unconditionally", "guaranteed", "guarantees",
+        "automatically", "universally", "همیشه", "تضمینی", "بدون‌قیدوشرط",
+    }
 )
-UPPER_BOUND_RE = re.compile(r"\b(?:up\s+to|at\s+most|maximum\s+of|max|under|less\s+than|below)\b", re.IGNORECASE)
-LOWER_BOUND_RE = re.compile(r"\b(?:at\s+least|minimum\s+of|min|over|more\s+than|above|exceeds?)\b", re.IGNORECASE)
+UPPER_BOUND_RE = re.compile(
+    r"(?:\b(?:up\s+to|at\s+most|maximum\s+of|max|under|less\s+than|below)\b|حداکثر|کمتر\s+از|زیر|تا\s+سقف)",
+    re.IGNORECASE,
+)
+LOWER_BOUND_RE = re.compile(
+    r"(?:\b(?:at\s+least|minimum\s+of|min|over|more\s+than|above|exceeds?)\b|حداقل|بیش\s+از|بالای|بیشتر\s+از)",
+    re.IGNORECASE,
+)
+_DIGIT_TRANSLATION = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_PERSIAN_ENTITY_ALIASES: dict[str, str] = {
+    "پستگرس": "postgresql",
+    "پستگرس‌کیوال": "postgresql",
+    "پستگرسکیوال": "postgresql",
+    "پایتون": "python",
+    "ری‌اکت": "react",
+    "ریاکت": "react",
+    "مای‌اس‌کیوال": "mysql",
+    "داکر": "docker",
+    "کوبرنتیز": "kubernetes",
+}
 
 NUMBER_UNIT_RE = re.compile(
     r"(?P<prefix>\$|€|£)?\s*(?P<val>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
@@ -236,9 +278,14 @@ def _norm_for_quote_match(text: str) -> str:
     return re.sub(r"\s+", " ", normalized.strip())
 
 
+def normalize_digits(text: str) -> str:
+    """Convert Persian/Arabic-Indic digits to ASCII digits for deterministic numeric matching."""
+    return (text or "").translate(_DIGIT_TRANSLATION)
+
+
 def _norm_for_match(text: str) -> str:
     """Lowercased normalization for lexical similarity, negation, hedging, and dedup."""
-    return _norm_for_quote_match(text).lower()
+    return normalize_digits(_norm_for_quote_match(text)).lower()
 
 
 def content_tokens(text: str) -> set[str]:
@@ -248,13 +295,18 @@ def content_tokens(text: str) -> set[str]:
 
 
 def has_negation(text: str) -> bool:
-    tokens = set(re.findall(r"[^\W_']+", _norm_for_match(text), flags=re.UNICODE))
-    return any(t in NEGATION_WORDS for t in tokens)
+    norm = _norm_for_match(text)
+    tokens = set(re.findall(r"[^\W_']+", norm, flags=re.UNICODE))
+    raw_fa = (text or "").replace("ي", "ی").replace("ك", "ک")
+    fa_tokens = set(re.findall(r"[\u0600-\u06FF\u200c]+", raw_fa))
+    fa_joined = {t.replace("\u200c", "") for t in fa_tokens}
+    return any(t in NEGATION_WORDS for t in (tokens | fa_tokens | fa_joined))
 
 
 def has_hedging(text: str) -> bool:
-    tokens = set(re.findall(r"[^\W_']+", _norm_for_match(text), flags=re.UNICODE))
-    return any(t in HEDGING_WORDS for t in tokens)
+    norm = _norm_for_match(text)
+    tokens = set(re.findall(r"[^\W_']+", norm, flags=re.UNICODE))
+    return any(t in HEDGING_WORDS for t in tokens) or bool(_PERSIAN_HEDGING_PHRASES_RE.search(text or ""))
 
 
 def has_correlation(text: str) -> bool:
@@ -343,7 +395,7 @@ def verify_excerpt_in_source(excerpt: str, source_text: str) -> tuple[bool, str 
 
 def extract_numbers_and_units(text: str) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
-    for m in NUMBER_UNIT_RE.finditer(text or ""):
+    for m in NUMBER_UNIT_RE.finditer(normalize_digits(text or "")):
         prefix = (m.group("prefix") or "").strip()
         raw_val = m.group("val").replace(",", "")
         unit = (m.group("unit") or "").lower()
@@ -376,13 +428,14 @@ def extract_numbers_and_units(text: str) -> list[tuple[str, str]]:
 
 
 def extract_dates_and_years(text: str) -> list[str]:
-    found = list(dict.fromkeys([*ISO_DATE_RE.findall(text or ""), *YEAR_RE.findall(text or "")]))
+    norm = normalize_digits(text or "")
+    found = list(dict.fromkeys([*ISO_DATE_RE.findall(norm), *YEAR_RE.findall(norm)]))
     return found
 
 
 def extract_versions(text: str) -> list[str]:
     versions: list[str] = []
-    for m in VERSION_RE.finditer(text or ""):
+    for m in VERSION_RE.finditer(normalize_digits(text or "")):
         v = m.group(1)
         if v not in versions:
             versions.append(v)
@@ -395,7 +448,12 @@ def extract_entities(text: str) -> list[str]:
         ent = m.group(0).strip()
         if ent.lower() not in STOPWORDS and ent not in found:
             found.append(ent)
-    return found[:10]
+    # Recognize common Persian technical entity aliases deterministically
+    lowered = (text or "").replace("ي", "ی").replace("ك", "ک")
+    for fa_alias, canonical in _PERSIAN_ENTITY_ALIASES.items():
+        if fa_alias in lowered and canonical not in {e.lower() for e in found}:
+            found.append(canonical)
+    return found[:12]
 
 
 def check_numeric_and_temporal_consistency(
@@ -493,23 +551,48 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-def are_claims_contradictory(claim_a: str, claim_b: str) -> bool:
-    """Detect material conflict: shared topic with opposite polarity, bound, version, year, or numeric value."""
+def classify_claim_pair_conflict(
+    claim_a: str,
+    claim_b: str,
+) -> Literal["contradiction", "scope_different", "compatible", "unresolved"]:
+    """Entity-, version-, and date-aware conflict classifier.
+
+    Returns:
+    - `contradiction`: compatible scope with opposite polarity, conflicting bounds, or disjoint numeric values for same unit.
+    - `scope_different`: disjoint software versions, disjoint years/dates, or disjoint named entities.
+    - `compatible`: no material conflict detected.
+    - `unresolved`: ambiguous scope or insufficient shared topic.
+    """
     tok_a = content_tokens(claim_a)
     tok_b = content_tokens(claim_b)
-    # Exclude pure numeric tokens when measuring shared topic so short numeric conflicts match
-    # (e.g. "The increase was 50%." vs "The increase was 10%.")
     topic_a = {t for t in tok_a if not t.isdigit()}
     topic_b = {t for t in tok_b if not t.isdigit()}
     sim = max(_jaccard(tok_a, tok_b), _jaccard(topic_a, topic_b))
     if sim < 0.40:
-        return False
-    if has_negation(claim_a) != has_negation(claim_b):
-        return True
-    if has_numeric_bound_conflict(claim_a, claim_b):
-        return True
+        return "unresolved"
 
-    # Same topic, conflicting value for the same unit
+    # Scope compatibility guards: avoid false-positive contradictions across versions/dates/entities
+    vers_a = set(extract_versions(claim_a))
+    vers_b = set(extract_versions(claim_b))
+    if vers_a and vers_b and vers_a.isdisjoint(vers_b):
+        return "scope_different"
+
+    dates_a = set(extract_dates_and_years(claim_a))
+    dates_b = set(extract_dates_and_years(claim_b))
+    if dates_a and dates_b and dates_a.isdisjoint(dates_b):
+        return "scope_different"
+
+    ent_a = {e.lower() for e in extract_entities(claim_a)}
+    ent_b = {e.lower() for e in extract_entities(claim_b)}
+    if ent_a and ent_b and ent_a.isdisjoint(ent_b):
+        return "scope_different"
+
+    if has_negation(claim_a) != has_negation(claim_b):
+        return "contradiction"
+    if has_numeric_bound_conflict(claim_a, claim_b):
+        return "contradiction"
+
+    # Same topic & compatible scope, conflicting value for the same unit
     nums_a = {(v, u) for v, u in extract_numbers_and_units(claim_a) if u}
     nums_b = {(v, u) for v, u in extract_numbers_and_units(claim_b) if u}
     units_shared = {u for _, u in nums_a} & {u for _, u in nums_b}
@@ -517,8 +600,13 @@ def are_claims_contradictory(claim_a: str, claim_b: str) -> bool:
         va = {v for v, unit in nums_a if unit == u}
         vb = {v for v, unit in nums_b if unit == u}
         if va and vb and va.isdisjoint(vb):
-            return True
-    return False
+            return "contradiction"
+    return "compatible"
+
+
+def are_claims_contradictory(claim_a: str, claim_b: str) -> bool:
+    """Detect material conflict while respecting version, date, and entity scope."""
+    return classify_claim_pair_conflict(claim_a, claim_b) == "contradiction"
 
 
 def _same_qualifiers(claim_a: str, claim_b: str) -> bool:
@@ -1014,3 +1102,249 @@ def calibrate_confidence(
         unverifiable_claims=unverifiable,
         explanation=explanation,
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 4.7 Helpers: Chunk Selection, Freshness, Syndication & Prose Validation
+# ---------------------------------------------------------------------------
+
+
+def select_relevant_chunks(
+    chunks: list[SourceChunk],
+    query: str,
+    *,
+    max_chunks: int = 4,
+) -> tuple[list[SourceChunk], bool]:
+    """Select up to `max_chunks` keeping chunk 0 (intro/context) + highest query-overlap chunks.
+
+    Restores original deterministic document order. Returns `(selected, was_truncated)`.
+    """
+    cap = max(1, max_chunks)
+    if len(chunks) <= cap:
+        return list(chunks), False
+    q_toks = content_tokens(query)
+    if not q_toks:
+        return list(chunks[:cap]), True
+
+    selected_indices: set[int] = {0}
+    scored = sorted(
+        ((len(q_toks & content_tokens(c.text)), -idx, idx) for idx, c in enumerate(chunks) if idx != 0),
+        reverse=True,
+    )
+    for _score, _neg_idx, idx in scored:
+        if len(selected_indices) >= cap:
+            break
+        selected_indices.add(idx)
+    return [chunks[i] for i in sorted(selected_indices)], True
+
+
+_FA_CURRENT_RE = re.compile(r"(?:جدیدترین|امروز|در\s+حال\s+حاضر|فعلی|آخرین\s+نسخه|همین\s+الان)")
+_FA_RECENT_RE = re.compile(r"(?:اخیر|امسال|جدید|این\s+سال|اخیراً)")
+_FA_HIST_RE = re.compile(r"(?:تاریخی|تاریخچه|قدیمی|در\s+سال|گذشته)")
+_EN_CURRENT_RE = re.compile(r"\b(?:latest|current|currently|today|yesterday|now|right now)\b", re.IGNORECASE)
+_EN_RECENT_RE = re.compile(r"\b(?:recent|recently|this year|new release|202[4-9])\b", re.IGNORECASE)
+_EN_HIST_RE = re.compile(r"\b(?:history|historical|originally|in\s+19\d{2}|in\s+20[01]\d)\b", re.IGNORECASE)
+
+
+def detect_temporal_intent(question: str) -> Literal["current", "recent", "historical", "version_specific", "evergreen"]:
+    """Detect temporal research intent across Persian and English questions."""
+    q = normalize_digits(question or "")
+    if _EN_CURRENT_RE.search(q) or _FA_CURRENT_RE.search(q):
+        return "current"
+    if _EN_RECENT_RE.search(q) or _FA_RECENT_RE.search(q):
+        return "recent"
+    if _EN_HIST_RE.search(q) or _FA_HIST_RE.search(q):
+        return "historical"
+    if extract_versions(q):
+        return "version_specific"
+    return "evergreen"
+
+
+def evaluate_source_freshness(
+    published_date: str | None,
+    *,
+    reference_date: date | None = None,
+    temporal_intent: str = "evergreen",
+    recent_max_days: int = 365,
+    current_max_days: int = 180,
+) -> dict[str, Any]:
+    """Evaluate actual publication-date age without equating retrieval time with publication time."""
+    if not published_date or not isinstance(published_date, str):
+        return {"status": "unknown", "age_days": None, "fresh": None}
+    raw = published_date.strip()
+    try:
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", raw):
+            pub = datetime.strptime(raw, "%Y-%m-%d").date()
+        else:
+            pub = datetime.fromisoformat(raw.replace("Z", "+00:00")).date()
+    except ValueError:
+        return {"status": "invalid", "age_days": None, "fresh": None}
+
+    ref = reference_date or datetime.now(UTC).date()
+    age_days = (ref - pub).days
+    if age_days < 0:
+        return {"status": "future_date", "age_days": age_days, "fresh": False}
+    if temporal_intent in {"historical", "evergreen", "version_specific"}:
+        return {"status": "not_time_sensitive", "age_days": age_days, "fresh": True}
+    limit = current_max_days if temporal_intent == "current" else recent_max_days
+    is_fresh = age_days <= limit
+    return {
+        "status": "fresh" if is_fresh else "stale",
+        "age_days": age_days,
+        "fresh": is_fresh,
+        "threshold_days": limit,
+    }
+
+
+def detect_syndicated_sources(sources: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Conservative syndication / near-duplicate content detector across distinct domains.
+
+    Never invents publisher ownership relationships. Marks true publisher independence as `unknown`.
+    """
+    items: list[tuple[str, str, set[str]]] = []
+    for s in sources:
+        url = str(s.get("canonical_url") or s.get("url") or "")
+        dom = extract_registrable_domain(url) if url else ""
+        text = str(s.get("extracted_content") or s.get("snippet") or "")
+        toks = content_tokens(text)
+        if url and len(toks) >= 20:
+            items.append((url, dom, toks))
+
+    pairs: list[dict[str, Any]] = []
+    parent: dict[str, str] = {u: u for u, _, _ in items}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(len(items)):
+        u1, d1, t1 = items[i]
+        for j in range(i + 1, len(items)):
+            u2, d2, t2 = items[j]
+            if d1 and d2 and d1 == d2:
+                continue
+            sim = _jaccard(t1, t2)
+            if sim >= 0.85:
+                pairs.append(
+                    {"source_a": u1, "source_b": u2, "similarity": round(sim, 2)}
+                )
+                ra, rb = _find(u1), _find(u2)
+                if ra != rb:
+                    parent[rb] = ra
+
+    groups = len({_find(u) for u, _, _ in items}) if items else len(sources)
+    return {
+        "potential_syndication_pairs": pairs,
+        "syndication_detected": bool(pairs),
+        "estimated_independent_content_groups": groups,
+        "publisher_independence": "unknown",
+        "note": "eTLD+1 and lexical overlap are proxies; true publisher ownership independence is unknown.",
+    }
+
+
+_URL_IN_PROSE_RE = re.compile(r"https?://[^\s)\]>\"']+")
+
+
+def validate_synthesis_prose(
+    *,
+    executive_summary: str,
+    synthesis_notes: str,
+    key_takeaways: Sequence[str],
+    sources: Sequence[dict[str, Any]],
+    evidence_items: Sequence[dict[str, Any]],
+    findings: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Deterministically validate URLs, numeric values, and dates inside synthesized prose.
+
+    Preserves original prose for auditability and clearly distinguishes URL validity from claim validity.
+    """
+    combined = "\n".join([executive_summary, synthesis_notes, *key_takeaways]).strip()
+    if not combined:
+        return {
+            "status": "empty",
+            "validated_urls": [],
+            "fabricated_urls": [],
+            "unvalidated_numbers": [],
+            "unvalidated_dates": [],
+            "warnings": [],
+        }
+
+    known_urls: set[str] = set()
+    for s in sources:
+        for k in ("url", "canonical_url", "final_url"):
+            raw_u = str(s.get(k) or "").strip()
+            if raw_u:
+                known_urls.add(raw_u.rstrip(".,;:"))
+                with contextlib.suppress(Exception):
+                    known_urls.add(canonicalize_url(raw_u))
+
+    found_urls = list(dict.fromkeys(u.rstrip(".,;:") for u in _URL_IN_PROSE_RE.findall(combined)))
+    validated_urls: list[str] = []
+    fabricated_urls: list[str] = []
+    for u in found_urls:
+        canon_u = u
+        with contextlib.suppress(Exception):
+            canon_u = canonicalize_url(u)
+        if u in known_urls or canon_u in known_urls:
+            validated_urls.append(u)
+        else:
+            fabricated_urls.append(u)
+
+    corpus_parts: list[str] = []
+    for e in evidence_items:
+        corpus_parts.append(str(e.get("exact_excerpt") or ""))
+        corpus_parts.append(str(e.get("statement") or ""))
+        if e.get("published_date"):
+            corpus_parts.append(str(e["published_date"]))
+    for f in findings:
+        if f.get("verification_status") in {"supported", "partially_supported", "contradicted"}:
+            corpus_parts.append(str(f.get("claim") or ""))
+            corpus_parts.append(str(f.get("evidence_excerpt") or ""))
+    for s in sources:
+        if s.get("published_date"):
+            corpus_parts.append(str(s["published_date"]))
+    corpus = normalize_digits(" ".join(corpus_parts))
+
+    corpus_nums = {v for v, _ in extract_numbers_and_units(corpus)}
+    corpus_dates = set(extract_dates_and_years(corpus))
+
+    prose_dates = extract_dates_and_years(combined)
+    unvalidated_dates = [d for d in prose_dates if d not in corpus_dates]
+
+    prose_nums = extract_numbers_and_units(combined)
+    unvalidated_numbers: list[str] = []
+    seen_num_lbl: set[str] = set()
+    for val, unit in prose_nums:
+        if val in corpus_dates or val in unvalidated_dates:
+            continue
+        if not unit and len(val) == 1:
+            # Skip bare single-digit list numbering in prose
+            continue
+        lbl = f"{val}{unit}"
+        if val not in corpus_nums and lbl not in seen_num_lbl:
+            seen_num_lbl.add(lbl)
+            unvalidated_numbers.append(lbl)
+
+    warnings: list[str] = []
+    if fabricated_urls:
+        warnings.append(f"Synthesis cited {len(fabricated_urls)} URL(s) not present in collected sources.")
+    if unvalidated_numbers:
+        warnings.append(
+            f"Synthesis introduced {len(unvalidated_numbers)} numeric value(s) not found in verified evidence."
+        )
+    if unvalidated_dates:
+        warnings.append(
+            f"Synthesis cited {len(unvalidated_dates)} date/year reference(s) not found in evidence metadata."
+        )
+
+    status = "warnings" if warnings else "ok"
+    return {
+        "status": status,
+        "validated_urls": validated_urls,
+        "fabricated_urls": fabricated_urls,
+        "unvalidated_numbers": unvalidated_numbers[:15],
+        "unvalidated_dates": unvalidated_dates[:15],
+        "warnings": warnings,
+    }

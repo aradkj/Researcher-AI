@@ -32,6 +32,7 @@ from app.agents.research_quality import (
     extract_entities,
     extract_numbers_and_units,
     match_excerpt_in_source,
+    select_relevant_chunks,
 )
 from app.agents.state import CollectedSource, EvidenceItem, ExtractedFinding, ResearchGraphState
 from app.core.security import canonicalize_url
@@ -123,13 +124,19 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                 source["truncated"] = False
                 continue
 
-            chunks, was_truncated = chunk_source_text(
+            candidate_chunks, gen_truncated = chunk_source_text(
                 src_id,
                 raw_text,
                 chunk_size=deps.chunk_size,
                 overlap=deps.chunk_overlap,
+                max_chunks=max(deps.max_chunks_per_source * 3, 12),
+            )
+            chunks, sel_truncated = select_relevant_chunks(
+                candidate_chunks,
+                state.get("normalized_question", ""),
                 max_chunks=deps.max_chunks_per_source,
             )
+            was_truncated = gen_truncated or sel_truncated
             source["chunks_count"] = len(chunks)
             source["truncated"] = was_truncated
             if was_truncated:

@@ -58,7 +58,25 @@ def _sanitize_error_message(message: str, secrets: tuple[str, ...] = ()) -> str:
     for secret in secrets:
         if secret:
             cleaned = cleaned.replace(secret, "***REDACTED***")
-    return cleaned
+    import re as _re
+
+    cleaned = _re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}", "Bearer ***REDACTED***", cleaned)
+    cleaned = _re.sub(
+        r"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|key|secret|password|auth)=)[^&#\s]+",
+        r"\1***REDACTED***",
+        cleaned,
+    )
+    cleaned = _re.sub(
+        r"(?i)(authorization|x-subscription-token|x-api-key|cookie)\s*[:=]\s*[^\r\n;,]{4,}",
+        r"\1: ***REDACTED***",
+        cleaned,
+    )
+    cleaned = _re.sub(
+        r"\b(?:sk-[A-Za-z0-9_\-]{12,}|tvly-[A-Za-z0-9_\-]{12,}|BSA[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_\-]{20,})",
+        "***REDACTED***",
+        cleaned,
+    )
+    return cleaned[:400]
 
 
 class SearchProvider(abc.ABC):

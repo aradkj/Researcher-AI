@@ -23,6 +23,51 @@ from app.core.security import (
 FetchMetadataFn = Callable[..., Awaitable[SourceMetadata]]
 
 
+def _blocked_source_record(
+    item: dict[str, Any],
+    *,
+    url: str,
+    canon_url: str,
+    default_provider: str,
+    reason: str,
+) -> CollectedSource:
+    """Build a blocked source record preserving full multi-query/provider provenance."""
+    primary_provider = str(item.get("provider", default_provider))
+    primary_query = str(item.get("query_used", ""))
+    return CollectedSource(
+        source_id=stable_id("src", canon_url or url),
+        url=url,
+        canonical_url=canon_url or url,
+        final_url=url,
+        title=str(item.get("title", url))[:300],
+        domain=extract_domain(url),
+        registrable_domain=extract_registrable_domain(url),
+        provider=primary_provider,
+        query_used=primary_query,
+        query_language=str(item.get("query_language", "unknown")),
+        query_origin=str(item.get("query_origin", "original_variant")),
+        matched_queries=list(item.get("matched_queries") or ([primary_query] if primary_query else [])),
+        matched_providers=list(item.get("matched_providers") or [primary_provider]),
+        query_attributions=[
+            dict(a) for a in (item.get("query_attributions") or []) if isinstance(a, dict)
+        ],
+        snippet=str(item.get("snippet", "")),
+        extracted_content="",
+        evidence_summary="",
+        source_language="unknown",
+        source_language_confidence="none",
+        source_language_method="script_and_lexical_heuristic",
+        quality_score=0.05,
+        status="blocked",
+        extraction_status="failed",
+        chunks_count=0,
+        truncated=False,
+        http_status=None,
+        error_reason=f"Security block: {reason}",
+        retrieved_at=utc_iso(),
+    )
+
+
 def make_source_collection_node(
     deps: ResearchGraphDeps,
     *,
@@ -57,32 +102,12 @@ def make_source_collection_node(
                 canon_url = canonicalize_url(url)
             except Exception as exc:
                 existing_sources.append(
-                    CollectedSource(
-                        source_id=stable_id("src", url),
+                    _blocked_source_record(
+                        item,
                         url=url,
-                        canonical_url=url,
-                        final_url=url,
-                        title=str(item.get("title", url))[:300],
-                        domain=extract_domain(url),
-                        registrable_domain=extract_registrable_domain(url),
-                        provider=str(item.get("provider", deps.search_provider.name)),
-                        query_used=str(item.get("query_used", "")),
-                        query_language=str(item.get("query_language", "unknown")),
-                        query_origin=str(item.get("query_origin", "original_variant")),
-                        snippet=str(item.get("snippet", "")),
-                        extracted_content="",
-                        evidence_summary="",
-                        source_language="unknown",
-                        source_language_confidence="none",
-                        source_language_method="script_and_lexical_heuristic",
-                        quality_score=0.05,
-                        status="blocked",
-                        extraction_status="failed",
-                        chunks_count=0,
-                        truncated=False,
-                        http_status=None,
-                        error_reason=f"Security block: {exc}",
-                        retrieved_at=utc_iso(),
+                        canon_url=url,
+                        default_provider=deps.search_provider.name,
+                        reason=str(exc),
                     )
                 )
                 continue
@@ -95,32 +120,12 @@ def make_source_collection_node(
                 validate_external_url(url, resolve_dns=deps.resolve_dns_for_fetch)
             except Exception as exc:
                 existing_sources.append(
-                    CollectedSource(
-                        source_id=stable_id("src", canon_url),
+                    _blocked_source_record(
+                        item,
                         url=url,
-                        canonical_url=canon_url,
-                        final_url=url,
-                        title=str(item.get("title", url))[:300],
-                        domain=extract_domain(url),
-                        registrable_domain=extract_registrable_domain(url),
-                        provider=str(item.get("provider", deps.search_provider.name)),
-                        query_used=str(item.get("query_used", "")),
-                        query_language=str(item.get("query_language", "unknown")),
-                        query_origin=str(item.get("query_origin", "original_variant")),
-                        snippet=str(item.get("snippet", "")),
-                        extracted_content="",
-                        evidence_summary="",
-                        source_language="unknown",
-                        source_language_confidence="none",
-                        source_language_method="script_and_lexical_heuristic",
-                        quality_score=0.05,
-                        status="blocked",
-                        extraction_status="failed",
-                        chunks_count=0,
-                        truncated=False,
-                        http_status=None,
-                        error_reason=f"Security block: {exc}",
-                        retrieved_at=utc_iso(),
+                        canon_url=canon_url,
+                        default_provider=deps.search_provider.name,
+                        reason=str(exc),
                     )
                 )
                 continue

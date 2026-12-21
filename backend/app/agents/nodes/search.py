@@ -6,7 +6,7 @@ import contextlib
 from typing import Any
 
 from app.agents.multilingual import classify_query_origin, detect_language, normalize_query_text
-from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort
+from app.agents.nodes.common import ResearchGraphDeps, notify, sanitize_error_text, should_abort
 from app.agents.state import ResearchGraphState
 from app.core.security import canonicalize_url, extract_registrable_domain
 
@@ -185,7 +185,7 @@ def make_search_node(deps: ResearchGraphDeps):
                     new_count += 1
             except Exception as exc:
                 outcome = "error"
-                errors.append(f"Query '{query}' failed: {exc}")
+                errors.append(f"Query '{query}' failed: {sanitize_error_text(str(exc))}")
                 raw_attempts = getattr(deps.search_provider, "last_attempts", None)
                 if isinstance(raw_attempts, list):
                     provider_attempts = [

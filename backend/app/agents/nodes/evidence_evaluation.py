@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from app.agents.multilingual import (
@@ -11,15 +10,17 @@ from app.agents.multilingual import (
     normalize_query_text,
 )
 from app.agents.nodes.common import ResearchGraphDeps, call_llm_json, notify, should_abort
-from app.agents.prompts.templates import build_evaluation_prompt
-from app.agents.research_quality import VerificationResult, calibrate_confidence
+from app.agents.prompts.templates import build_evaluation_prompt, wrap_untrusted_text
+from app.agents.research_quality import (
+    VerificationResult,
+    calibrate_confidence,
+    detect_syndicated_sources,
+    detect_temporal_intent,
+    evaluate_source_freshness,
+)
 from app.agents.state import ResearchGraphState
 
 _MAX_EVALUATED_FINDINGS = 25
-_FRESHNESS_RE = re.compile(
-    r"\b(latest|current|recent|today|yesterday|this year|new release|202[4-9])\b",
-    re.IGNORECASE,
-)
 
 
 def make_evidence_evaluation_node(deps: ResearchGraphDeps):
@@ -74,12 +75,15 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
                 "events": [*state.get("events", []), ev],
             }
 
-        findings_block = "\n".join(
-            (
-                f"- [{f.get('claim_type')}/{f.get('verification_status', 'unverifiable')}] "
-                f"({float(f.get('confidence', 0.5)):.2f}) {f.get('claim')} [source: {f.get('source_url')}]"
-            )
-            for f in selected_findings
+        findings_block = wrap_untrusted_text(
+            "EXTRACTED_FINDINGS",
+            "\n".join(
+                (
+                    f"- [{f.get('claim_type')}/{f.get('verification_status', 'unverifiable')}] "
+                    f"({float(f.get('confidence', 0.5)):.2f}) {f.get('claim')} [source: {f.get('source_url')}]"
+                )
+                for f in selected_findings
+            ),
         )
         prompt = build_evaluation_prompt(
             state["normalized_question"],
@@ -111,7 +115,22 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
 
         # Deterministic confidence calibration OVERRIDES raw LLM confidence numbers
         ver_results = [VerificationResult.model_validate(v) for v in state.get("verification_results", [])]
-        requires_freshness = bool(_FRESHNESS_RE.search(state.get("normalized_question", "")))
+        temporal_intent = detect_temporal_intent(state.get("normalized_question", ""))
+        requires_freshness = temporal_intent in {"current", "recent"}
+        source_freshness = [
+            evaluate_source_freshness(
+                s.get("published_date"),
+                temporal_intent=temporal_intent,
+            )
+            for s in sources
+        ]
+        freshness_summary = {
+            "temporal_intent": temporal_intent,
+            "fresh_count": sum(1 for f in source_freshness if f["status"] == "fresh"),
+            "stale_count": sum(1 for f in source_freshness if f["status"] == "stale"),
+            "unknown_count": sum(1 for f in source_freshness if f["status"] == "unknown"),
+        }
+        source_independence_summary = detect_syndicated_sources([dict(s) for s in sources])
         breakdown = calibrate_confidence(
             findings=[dict(f) for f in findings],
             verification_results=ver_results,
@@ -183,6 +202,8 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             "confidence_level": breakdown.level,
             "confidence_score": breakdown.score,
             "confidence_breakdown": breakdown.model_dump(),
+            "freshness_summary": freshness_summary,
+            "source_independence_summary": source_independence_summary,
             "truncation_metrics": truncation_metrics,
             "pending_queries": follow_up,
             "pending_query_metadata": follow_up_meta,

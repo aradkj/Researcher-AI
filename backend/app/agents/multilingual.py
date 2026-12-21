@@ -184,6 +184,60 @@ def classify_query_origin(
     return "original_variant"
 
 
+def normalize_digits(text: str) -> str:
+    """Convert Persian (۰-۹) and Arabic-Indic (٠-٩) digits to ASCII 0-9."""
+    trans = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+    return (text or "").translate(trans)
+
+
+_PERSIAN_NEG_CHECK = frozenset(
+    {
+        "نیست", "نیستند", "نمی‌شود", "نمیشود", "نخواهد", "نمی‌کند", "نمیکند",
+        "ندارد", "ندارند", "بدون", "عدم", "فاقد", "هرگز", "هیچ", "نبود", "نشده", "نه",
+    }
+)
+_ENGLISH_NEG_CHECK = frozenset(
+    {"not", "no", "never", "none", "neither", "cannot", "without", "lack", "lacks", "fails"}
+)
+
+
+def _has_question_negation(text: str) -> bool:
+    norm = (text or "").replace("ي", "ی").replace("ك", "ک").lower()
+    tokens = set(re.findall(r"[^\W_']+", norm, flags=re.UNICODE))
+    norm_tokens = {t.replace("\u200c", "") for t in tokens}
+    return bool((tokens & _ENGLISH_NEG_CHECK) or ((tokens | norm_tokens) & _PERSIAN_NEG_CHECK))
+
+
+def validate_normalized_question(raw_question: str, normalized_question: str) -> tuple[str, list[str]]:
+    """Verify LLM-rewritten question preserves polarity and critical numeric/version tokens.
+
+    If negation flips or a version/year/numeric literal from `raw_question` is dropped,
+    falls back deterministically to `raw_question` and returns structured warning messages.
+    """
+    raw = normalize_query_text(raw_question)
+    norm = normalize_query_text(normalized_question)
+    if not norm:
+        return raw, ["Normalized question was empty; preserved original question."]
+
+    warnings: list[str] = []
+    if _has_question_negation(raw) != _has_question_negation(norm):
+        warnings.append(
+            "Question normalization altered negation polarity; reverted to original question."
+        )
+
+    raw_nums = set(re.findall(r"\b\d+(?:\.\d+)*\b", normalize_digits(raw)))
+    norm_nums = set(re.findall(r"\b\d+(?:\.\d+)*\b", normalize_digits(norm)))
+    dropped_nums = sorted(raw_nums - norm_nums)
+    if dropped_nums:
+        warnings.append(
+            f"Question normalization dropped numeric/version constraint(s) {dropped_nums}; reverted to original question."
+        )
+
+    if warnings:
+        return raw, warnings
+    return norm, []
+
+
 def dedupe_query_metadata(entries: list[QueryMetadata], *, max_queries: int) -> list[QueryMetadata]:
     """Deduplicate query metadata entries case-insensitively while enforcing `max_queries`."""
     deduped: list[QueryMetadata] = []

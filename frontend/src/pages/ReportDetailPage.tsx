@@ -49,6 +49,10 @@ export function ReportDetailPage() {
     );
   }
 
+  const qLang = String((report.report_json as Record<string, unknown> | null)?.question_language ?? "");
+  const isPersian = qLang === "fa" || /[\u0600-\u06FF]/.test(report.title || "");
+  const reportDir = isPersian ? "rtl" : qLang === "mixed" ? "auto" : "ltr";
+
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
       <Space style={{ width: "100%", justifyContent: "space-between" }} wrap>
@@ -96,7 +100,7 @@ export function ReportDetailPage() {
               key: "markdown",
               label: "Rendered Report",
               children: (
-                <div className="markdown-report">
+                <div className="markdown-report" dir={reportDir} lang={isPersian ? "fa" : "en"}>
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{report.markdown_content}</ReactMarkdown>
                 </div>
               ),

@@ -55,6 +55,8 @@ RELEVANCE_STOPWORDS = frozenset(
         "the", "and", "for", "with", "from", "into", "about", "what", "how", "are", "does",
         "that", "their", "between", "when", "where", "which", "this", "have", "will", "more",
         "than", "diff", "differ", "compare", "comparison", "versus",
+        "و", "در", "به", "از", "با", "برای", "که", "این", "آن", "را", "یک", "یا", "تا",
+        "است", "هست", "بود", "شد", "چیست", "چگونه", "چرا", "کدام", "مقایسه", "تفاوت",
     }
 )
 DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -244,15 +246,18 @@ def _domain_matches_host(domain: str, candidate: str) -> bool:
 def _compute_query_relevance(query: str, title: str, text: str, url: str) -> tuple[float, list[str]]:
     if not query.strip():
         return 0.5, ["no query supplied for relevance"]
+    norm_q = query.replace("ي", "ی").replace("ك", "ک").lower()
     tokens = [
-        t for t in re.findall(r"[a-z0-9]+", query.lower()) if len(t) >= 3 and t not in RELEVANCE_STOPWORDS
+        t
+        for t in re.findall(r"[\u0600-\u06FF]+|[a-z0-9]+", norm_q)
+        if len(t) >= 2 and t not in RELEVANCE_STOPWORDS
     ]
     unique_tokens = list(dict.fromkeys(tokens))
     if not unique_tokens:
         return 0.5, ["no substantive query tokens"]
 
-    haystack_title = f"{title} {url}".lower()
-    haystack_body = text[:2500].lower()
+    haystack_title = f"{title} {url}".replace("ي", "ی").replace("ك", "ک").lower()
+    haystack_body = text[:2500].replace("ي", "ی").replace("ك", "ک").lower()
     matched_title = sum(1 for t in unique_tokens if t in haystack_title)
     matched_body = sum(1 for t in unique_tokens if t in haystack_body)
     weighted_hits = min(len(unique_tokens), matched_title * 1.0 + matched_body * 0.7)

@@ -183,6 +183,9 @@ class ResearchGraphState(TypedDict, total=False):
     # Synthesis & report outputs
     executive_summary: str
     synthesis_notes: str
+    synthesis_validation: dict[str, Any]
+    source_independence_summary: dict[str, Any]
+    freshness_summary: dict[str, Any]
     report_title: str
     report_markdown: str
     report_html: str

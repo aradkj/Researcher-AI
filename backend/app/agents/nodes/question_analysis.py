@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.agents.multilingual import validate_normalized_question
 from app.agents.nodes.common import (
     ResearchGraphDeps,
     call_llm_json,
@@ -30,16 +31,21 @@ def make_question_analysis_node(deps: ResearchGraphDeps):
         title = normalize_whitespace(
             str(data.get("title") or state.get("title") or state["raw_question"][:90])
         )
-        normalized = normalize_whitespace(str(data.get("normalized_question") or state["raw_question"]))
+        raw_norm = normalize_whitespace(str(data.get("normalized_question") or state["raw_question"]))
+        normalized, norm_warnings = validate_normalized_question(state["raw_question"], raw_norm)
+        limitations = list(state.get("limitations", []))
+        for w in norm_warnings:
+            if w not in limitations:
+                limitations.append(w)
         objective = normalize_whitespace(str(data.get("objective") or f"Investigate: {normalized}"))
         key_concepts = [str(c).strip() for c in data.get("key_concepts", []) if str(c).strip()][:8]
         ev = await notify(
             deps,
             "question_analysis",
-            "info",
+            "warning" if norm_warnings else "info",
             f"Decomposed question into {len(subquestions)} subquestions.",
             15,
-            {"subquestions": subquestions},
+            {"subquestions": subquestions, "normalization_warnings": norm_warnings},
         )
         return {
             "title": title[:200],
@@ -47,6 +53,7 @@ def make_question_analysis_node(deps: ResearchGraphDeps):
             "objective": objective,
             "key_concepts": key_concepts,
             "subquestions": subquestions,
+            "limitations": limitations,
             "current_stage": "question_analysis",
             "progress": 15,
             "stage_history": [*state.get("stage_history", []), "question_analysis"],
