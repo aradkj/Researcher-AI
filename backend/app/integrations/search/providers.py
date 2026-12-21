@@ -518,6 +518,13 @@ class FallbackSearchProvider(SearchProvider):
       - `False` (default, backward-compatible): accepts a legitimate `[]` response without
         calling secondary providers.
       - `True`: tries the next configured provider when an earlier provider returns `[]`.
+    - Controlled outcome precedence:
+      - Returns results immediately as soon as any provider returns non-empty hits.
+      - An empty result (`[]`) is returned only when the configured fallback policy
+        completes without unresolved transient provider failures and without being
+        truncated by `max_provider_attempts`.
+      - Unresolved transient errors or attempt-limit truncation raise `SearchTransientError`
+        rather than silently reporting a definitive empty search.
     - Bounds total provider calls per search via `max_provider_attempts`.
     - Records per-attempt outcomes in `last_attempts` and errors in `last_errors` (no secrets).
     """
@@ -545,14 +552,17 @@ class FallbackSearchProvider(SearchProvider):
         auth_errors: list[str] = []
         transient_errors: list[str] = []
         attempts = 0
+        max_attempts = max(1, self.max_provider_attempts)
         saw_empty_success = False
+        chain_incomplete = False
 
         for provider in self.providers:
-            if attempts >= max(1, self.max_provider_attempts):
-                break
             if not provider.is_configured():
                 self.last_attempts.append({"provider": provider.name, "outcome": "skipped_unconfigured"})
                 continue
+            if attempts >= max_attempts:
+                chain_incomplete = True
+                break
             attempts += 1
             try:
                 results = await provider.search(query, max_results=max_results)
@@ -563,6 +573,8 @@ class FallbackSearchProvider(SearchProvider):
                 saw_empty_success = True
                 self.last_attempts.append({"provider": provider.name, "outcome": "empty"})
                 if not self.fallback_on_empty:
+                    if transient_errors:
+                        break
                     return []
                 logger.info("search_provider_empty_fallback", provider=provider.name)
                 continue
@@ -588,12 +600,27 @@ class FallbackSearchProvider(SearchProvider):
 
         if auth_errors:
             raise SearchAuthError("; ".join(auth_errors))
-        if saw_empty_success:
-            return []
         if transient_errors:
+            if chain_incomplete:
+                raise SearchTransientError(
+                    f"All search providers failed (max_provider_attempts={max_attempts} "
+                    f"reached): {'; '.join(transient_errors)}"
+                )
+            if saw_empty_success:
+                raise SearchTransientError(
+                    "Search fallback chain completed with unresolved transient "
+                    f"provider failure(s): {'; '.join(transient_errors)}"
+                )
             raise SearchTransientError(
                 f"All search providers failed: {'; '.join(transient_errors)}"
             )
+        if chain_incomplete:
+            raise SearchTransientError(
+                "Search fallback chain did not complete before reaching "
+                f"max_provider_attempts={max_attempts}."
+            )
+        if saw_empty_success:
+            return []
         raise SearchAuthError("No search provider is configured.")
 
 

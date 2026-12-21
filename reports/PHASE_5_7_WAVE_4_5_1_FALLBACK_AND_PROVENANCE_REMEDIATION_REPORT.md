@@ -161,3 +161,15 @@ All 6 baseline report artifacts remained byte-for-byte identical after all tests
 
 - `research_service.py` runtime wiring of `search_fallback_on_empty` is verified by unit/source inspection and `build_search_provider()` tests; a live Tavily/Brave-to-DuckDuckGo failover drill remains unexecuted because no paid API keys are configured in this local environment.
 - No Wave 4.6 work was started. When ready to publish Wave 4.5.1, run an explicit commit/push workflow after reviewing `git diff`.
+
+---
+
+## 13. Post-Push / Wave 4.5.2 Follow-up Addendum
+
+> [!NOTE]
+> Sections 1–12 above record the **original local pre-publication Wave 4.5.1 validation** performed against baseline HEAD `29ae80ce561a64b01b780ed749e0e76542cf937c` (before commit/push). Those historical test results have not been rewritten.
+
+- **Subsequent Wave 4.5.1 Publication:** After the original report was written, Wave 4.5.1 was committed and pushed to `main`.
+- **Published Wave 4.5.1 Exact Commit SHA:** `86657b56717bffef25bb314be2faf5c051f58420`
+- **Wave 4.5.1 GitHub Actions CI Run:** `50805617849` — `completed/success`
+- **Wave 4.5.2 Follow-up Remediation:** Performed locally against published baseline `86657b56717bffef25bb314be2faf5c051f58420` to fix Finding W4.5.2-F01 (`FallbackSearchProvider.search()` returning `[]` when `fallback_on_empty=True` and a later provider fails transiently or the attempt limit truncates the configured chain). See [PHASE_5_8_WAVE_4_5_2_FALLBACK_FAILURE_SEMANTICS_REPORT.md](file:///C:/AI/resercher-agent/reports/PHASE_5_8_WAVE_4_5_2_FALLBACK_FAILURE_SEMANTICS_REPORT.md).
