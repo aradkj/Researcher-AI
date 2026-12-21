@@ -37,6 +37,7 @@ from app.agents.state import CollectedSource, EvidenceItem, ExtractedFinding, Re
 from app.core.security import canonicalize_url
 
 _MAX_EXCERPT_RETRIES_PER_SOURCE = 3
+_MAX_EXTRACTED_SOURCES = 10
 
 
 def _select_best_chunk(claim: str, chunks: list[SourceChunk]) -> SourceChunk:
@@ -60,6 +61,16 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             for s in sources
             if s.get("status") != "blocked" and (s.get("extracted_content") or s.get("snippet"))
         ]
+        truncation_metrics: dict[str, Any] = dict(state.get("truncation_metrics") or {})
+        selected_usable = usable[:_MAX_EXTRACTED_SOURCES]
+        omitted_sources_count = max(0, len(usable) - len(selected_usable))
+        truncation_metrics["evidence_extraction"] = {
+            "stage": "evidence_extraction",
+            "eligible_count": len(usable),
+            "selected_count": len(selected_usable),
+            "omitted_count": omitted_sources_count,
+            "limit": _MAX_EXTRACTED_SOURCES,
+        }
         if not usable:
             ev = await notify(
                 deps,
@@ -70,6 +81,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             )
             return {
                 "sources": sources,
+                "truncation_metrics": truncation_metrics,
                 "current_stage": "evidence_extraction",
                 "progress": 64,
                 "stage_history": [*state.get("stage_history", []), "evidence_extraction"],
@@ -95,7 +107,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
         added_findings_total = 0
 
         # Process each usable source INDEPENDENTLY so unrelated texts are never merged before provenance
-        for source in usable[:10]:
+        for source in selected_usable:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
 
@@ -347,7 +359,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             "evidence_extraction",
             "info",
             (
-                f"Extracted {added_findings_total} per-source finding(s) across {len(usable[:10])} source(s) "
+                f"Extracted {added_findings_total} per-source finding(s) across {len(selected_usable)} source(s) "
                 f"({len(deduped_findings)} unique, {removed_now} duplicate(s) merged, "
                 f"{len(det_contradictions)} conflict(s) preserved)."
             ),
@@ -357,6 +369,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                 "total_findings": len(deduped_findings),
                 "duplicates_removed": removed_now,
                 "truncated_sources": truncated_count,
+                "omitted_sources_count": omitted_sources_count,
                 "evidence_items": len(existing_evidence),
                 "excerpt_retries": excerpt_retries,
                 "excerpt_retry_succeeded": excerpt_retry_succeeded,
@@ -376,6 +389,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             "contradictions": merged_contradictions,
             "duplicate_findings_removed": total_removed,
             "truncated_sources_count": truncated_count,
+            "truncation_metrics": truncation_metrics,
             "extraction_failures": extraction_failures,
             "excerpt_retries": excerpt_retries,
             "excerpt_retry_succeeded": excerpt_retry_succeeded,

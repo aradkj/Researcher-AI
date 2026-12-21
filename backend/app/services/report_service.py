@@ -102,6 +102,7 @@ def build_structured_report(
     evidence_items: list[dict[str, Any]] | None = None,
     duplicate_findings_removed: int = 0,
     truncated_sources_count: int = 0,
+    truncation_metrics: dict[str, Any] | None = None,
     extraction_failures: list[str] | None = None,
     question_language: str = "unknown",
     original_question: str = "",
@@ -109,6 +110,9 @@ def build_structured_report(
     source_language_summary: dict[str, int] | None = None,
     english_only_for_persian_question: bool = False,
     quote_metrics: dict[str, int] | None = None,
+    stop_reason: str = "",
+    research_outcome: str = "",
+    completion_summary: str = "",
 ) -> tuple[str, str, dict[str, Any]]:
     """Build Markdown, safe HTML, and structured JSON report artifacts."""
     generated_at = datetime.now(UTC).isoformat()
@@ -119,16 +123,48 @@ def build_structured_report(
     q_meta = list(query_metadata or [])
     lang_summary = dict(source_language_summary or {})
     q_metrics = dict(quote_metrics or {})
+    trunc_details = dict(truncation_metrics or {})
+
+    def _omitted(stage_dict: Any) -> int:
+        if not isinstance(stage_dict, dict):
+            return 0
+        try:
+            return max(0, int(stage_dict.get("omitted_count", 0)))
+        except (TypeError, ValueError):
+            return 0
+
+    raw_synth_trunc = trunc_details.get("synthesis")
+    synth_trunc: dict[str, Any] = raw_synth_trunc if isinstance(raw_synth_trunc, dict) else {}
+    omitted_sources_count = _omitted(trunc_details.get("evidence_extraction"))
+    omitted_findings_count = _omitted(trunc_details.get("evidence_evaluation"))
+    omitted_verified_claims_count = _omitted(synth_trunc.get("verified"))
+    omitted_contradicted_claims_count = _omitted(synth_trunc.get("contradicted"))
+    omitted_unverified_claims_count = _omitted(synth_trunc.get("unverified"))
+    has_omissions = any(
+        c > 0
+        for c in (
+            omitted_sources_count,
+            omitted_findings_count,
+            omitted_verified_claims_count,
+            omitted_contradicted_claims_count,
+            omitted_unverified_claims_count,
+        )
+    )
 
     established_findings = [
         f
         for f in findings
-        if f.get("verification_status") in {"supported", "partially_supported", "contradicted", None, ""}
+        if f.get("verification_status") in {"supported", "partially_supported"}
+    ]
+    contradicted_findings = [
+        f
+        for f in findings
+        if f.get("verification_status") == "contradicted"
     ]
     unverified_findings = [
         f
         for f in findings
-        if f.get("verification_status") in {"unsupported", "unverifiable"}
+        if f.get("verification_status") not in {"supported", "partially_supported", "contradicted"}
     ]
 
     report_json: dict[str, Any] = {
@@ -143,6 +179,9 @@ def build_structured_report(
         "model_name": model_name,
         "search_provider": search_provider,
         "iterations_completed": iterations,
+        "stop_reason": stop_reason,
+        "research_outcome": research_outcome,
+        "completion_summary": completion_summary,
         "executive_summary": executive_summary,
         "methodology": methodology,
         "subquestions": subquestions,
@@ -151,6 +190,11 @@ def build_structured_report(
         "english_only_for_persian_question": english_only_for_persian_question,
         "synthesis_notes": synthesis_notes,
         "findings": findings,
+        "findings_partition": {
+            "established": established_findings,
+            "contradicted": contradicted_findings,
+            "unverified": unverified_findings,
+        },
         "evidence_items": ev_items,
         "verification_results": ver_list,
         "sources": sources,
@@ -160,6 +204,12 @@ def build_structured_report(
         "extraction_metrics": {
             "duplicate_findings_removed": duplicate_findings_removed,
             "truncated_sources_count": truncated_sources_count,
+            "omitted_sources_count": omitted_sources_count,
+            "omitted_findings_count": omitted_findings_count,
+            "omitted_verified_claims_count": omitted_verified_claims_count,
+            "omitted_contradicted_claims_count": omitted_contradicted_claims_count,
+            "omitted_unverified_claims_count": omitted_unverified_claims_count,
+            "truncation_details": trunc_details,
             "extraction_failures": ext_failures,
             **q_metrics,
         },
@@ -178,6 +228,14 @@ def build_structured_report(
         f"**Generated:** `{generated_at}`  ",
         f"**Model:** `{model_name or 'unconfigured'}` | **Search Provider:** `{search_provider}` | **Iterations:** `{iterations}`  ",
         f"**Confidence Assessment:** **{confidence_level.upper()}** ({confidence_score:.2f} / 1.00)",
+        *(
+            [
+                f"**Research Outcome:** `{research_outcome or 'unspecified'}` | **Stop Reason:** `{stop_reason}`"
+                + (f" — {completion_summary}" if completion_summary else "")
+            ]
+            if stop_reason
+            else []
+        ),
         "",
         "## Executive Summary",
         "",
@@ -249,10 +307,21 @@ def build_structured_report(
         md_lines.append("")
 
     md_lines.extend(["## Conflicting Information", ""])
+    if contradicted_findings:
+        for idx, f in enumerate(contradicted_findings, start=1):
+            claim_text = str(f.get("claim", "")).replace("\n", " ")
+            src_url = _safe_markdown_url(str(f.get("source_url", "")))
+            src_title = str(f.get("source_title", src_url))
+            src_ref = f" ([{src_title}]({src_url}))" if src_url else ""
+            rationale = str(f.get("verification_rationale") or "").strip()
+            note = f" — {rationale}" if rationale else ""
+            md_lines.append(f"{idx}. `[ contradicted ]` {claim_text}{src_ref}{note}")
+        if contradictions:
+            md_lines.append("")
     if contradictions:
         for item in contradictions:
             md_lines.append(f"- {item}")
-    else:
+    if not contradicted_findings and not contradictions:
         md_lines.append("- No direct contradictions were detected across the collected sources.")
     md_lines.append("")
 
@@ -269,15 +338,35 @@ def build_structured_report(
         for lim in limitations:
             md_lines.append(f"- {lim}")
         md_lines.append("")
-    if ext_failures or truncated_sources_count > 0:
+    if ext_failures or truncated_sources_count > 0 or has_omissions:
         md_lines.append("### Extraction Completeness Notes")
         md_lines.append("")
         if truncated_sources_count > 0:
             md_lines.append(f"- {truncated_sources_count} source(s) were truncated due to chunk limits.")
+        if omitted_sources_count > 0:
+            md_lines.append(
+                f"- {omitted_sources_count} collected source(s) were excluded from evidence extraction due to configured processing limits."
+            )
+        if omitted_findings_count > 0:
+            md_lines.append(
+                f"- {omitted_findings_count} finding(s) were excluded from evidence evaluation due to prompt-size limits."
+            )
+        if omitted_verified_claims_count > 0:
+            md_lines.append(
+                f"- {omitted_verified_claims_count} verified claim(s) were excluded from final synthesis due to configured synthesis input limits."
+            )
+        if omitted_contradicted_claims_count > 0:
+            md_lines.append(
+                f"- {omitted_contradicted_claims_count} contradicted claim(s) were excluded from final synthesis due to configured synthesis input limits."
+            )
+        if omitted_unverified_claims_count > 0:
+            md_lines.append(
+                f"- {omitted_unverified_claims_count} unverified claim(s) were excluded from final synthesis due to configured synthesis input limits."
+            )
         for ef in ext_failures:
             md_lines.append(f"- {ef}")
         md_lines.append("")
-    if not gaps and not limitations and not ext_failures and truncated_sources_count == 0:
+    if not gaps and not limitations and not ext_failures and truncated_sources_count == 0 and not has_omissions:
         md_lines.append("- No major limitations recorded.")
         md_lines.append("")
 

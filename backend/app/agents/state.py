@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
+
+StopReason = Literal[
+    "sufficient_evidence",
+    "insufficient_evidence",
+    "max_iterations_reached",
+    "max_searches_reached",
+    "no_new_queries",
+    "provider_unconfigured",
+    "search_failed",
+    "cancelled",
+]
+ResearchOutcome = Literal[
+    "sufficient",
+    "partial",
+    "insufficient",
+    "failed",
+    "cancelled",
+]
 
 
 class CollectedSource(TypedDict, total=False):
@@ -150,6 +168,7 @@ class ResearchGraphState(TypedDict, total=False):
     confidence_breakdown: dict[str, Any]
     duplicate_findings_removed: int
     truncated_sources_count: int
+    truncation_metrics: dict[str, Any]
     extraction_failures: list[str]
     excerpt_retries: int
     excerpt_retry_succeeded: int
@@ -173,6 +192,9 @@ class ResearchGraphState(TypedDict, total=False):
     current_stage: str
     progress: int
     status: str  # running | completed | failed | cancelled
+    stop_reason: StopReason | str
+    research_outcome: ResearchOutcome | str
+    completion_summary: str
     error_message: str | None
     stage_history: list[str]
     events: list[dict[str, Any]]

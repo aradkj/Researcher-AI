@@ -124,6 +124,89 @@ def should_abort(state: ResearchGraphState, deps: ResearchGraphDeps) -> bool:
     return bool(deps.is_cancelled and deps.is_cancelled())
 
 
+STOP_REASON_MESSAGES: dict[str, str] = {
+    "sufficient_evidence": "Research completed with sufficient supporting evidence.",
+    "insufficient_evidence": "Research execution finished, but available evidence was insufficient to fully answer the question.",
+    "max_iterations_reached": "Research stopped because the maximum iteration limit was reached.",
+    "max_searches_reached": "Research stopped because the maximum search limit was reached.",
+    "no_new_queries": "Research stopped because no eligible unseen follow-up query remained.",
+    "provider_unconfigured": "Research could not run search because no usable search provider is configured.",
+    "search_failed": "Research could not obtain evidence because search execution failed.",
+    "cancelled": "Research task was cancelled before completion.",
+}
+
+
+def resolve_stop_reason_and_outcome(
+    *,
+    cancelled: bool = False,
+    provider_configured: bool = True,
+    needs_more_research: bool = False,
+    iteration: int = 0,
+    max_iterations: int = 2,
+    searches_executed: int = 0,
+    max_searches: int = 12,
+    has_new_queries: bool = False,
+    findings_count: int = 0,
+    supported_or_partial_count: int = 0,
+    confidence_level: str = "insufficient",
+    has_gaps: bool = False,
+    has_search_errors: bool = False,
+) -> tuple[str, str, str]:
+    """Deterministically map terminal workflow state to `(stop_reason, research_outcome, summary)`.
+
+    Precedence (strict, deterministic):
+    1. `cancelled`
+    2. `provider_unconfigured` (no usable search provider and no findings)
+    3. `search_failed` (search errors with zero findings)
+    4. Technical stop when `needs_more_research` is True:
+       - `max_iterations_reached`
+       - `max_searches_reached`
+       - `no_new_queries`
+    5. Natural stop:
+       - `sufficient_evidence` only when supported/partial claims exist, confidence is high/medium, and no gaps remain
+       - `insufficient_evidence` otherwise
+    """
+    if cancelled:
+        reason = "cancelled"
+        return reason, "cancelled", STOP_REASON_MESSAGES[reason]
+    if not provider_configured and findings_count == 0:
+        reason = "provider_unconfigured"
+        return reason, "failed", STOP_REASON_MESSAGES[reason]
+    if has_search_errors and findings_count == 0:
+        reason = "search_failed"
+        return reason, "failed", STOP_REASON_MESSAGES[reason]
+
+    partial_or_insuff = "partial" if supported_or_partial_count > 0 else "insufficient"
+    if needs_more_research:
+        if iteration >= max(1, max_iterations):
+            reason = "max_iterations_reached"
+            return reason, partial_or_insuff, STOP_REASON_MESSAGES[reason]
+        if searches_executed >= max(1, max_searches):
+            reason = "max_searches_reached"
+            return reason, partial_or_insuff, STOP_REASON_MESSAGES[reason]
+        if not has_new_queries:
+            reason = "no_new_queries"
+            return reason, partial_or_insuff, STOP_REASON_MESSAGES[reason]
+
+    if (
+        supported_or_partial_count > 0
+        and confidence_level in {"high", "medium"}
+        and not has_gaps
+    ):
+        reason = "sufficient_evidence"
+        return reason, "sufficient", STOP_REASON_MESSAGES[reason]
+    reason = "insufficient_evidence"
+    return reason, partial_or_insuff, STOP_REASON_MESSAGES[reason]
+
+
+def count_supported_or_partial_findings(state: ResearchGraphState) -> int:
+    return sum(
+        1
+        for f in state.get("findings", [])
+        if f.get("verification_status") in {"supported", "partially_supported"}
+    )
+
+
 async def notify(
     deps: ResearchGraphDeps,
     stage: str,

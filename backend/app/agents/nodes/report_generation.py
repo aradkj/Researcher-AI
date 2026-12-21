@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort
+from app.agents.nodes.common import (
+    STOP_REASON_MESSAGES,
+    ResearchGraphDeps,
+    count_supported_or_partial_findings,
+    notify,
+    resolve_stop_reason_and_outcome,
+    should_abort,
+)
 from app.agents.state import ResearchGraphState
 from app.services.report_service import build_structured_report
 
@@ -15,6 +22,28 @@ def make_report_generation_node(deps: ResearchGraphDeps):
             return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
         title = state.get("title") or state.get("raw_question", "Research Report")[:90]
         plan = state.get("research_plan") or {}
+        stop_reason = str(state.get("stop_reason") or "").strip()
+        research_outcome = str(state.get("research_outcome") or "").strip()
+        completion_summary = str(state.get("completion_summary") or "").strip()
+        if not stop_reason:
+            stop_reason, research_outcome, completion_summary = resolve_stop_reason_and_outcome(
+                cancelled=bool(state.get("cancelled")),
+                provider_configured=deps.search_provider.is_configured(),
+                needs_more_research=bool(state.get("needs_more_research", False)),
+                iteration=int(state.get("iteration", 0)),
+                max_iterations=int(state.get("max_iterations", 2)),
+                searches_executed=int(state.get("searches_executed", 0)),
+                max_searches=int(state.get("max_searches", 12)),
+                has_new_queries=bool(state.get("pending_queries")),
+                findings_count=len(state.get("findings", [])),
+                supported_or_partial_count=count_supported_or_partial_findings(state),
+                confidence_level=str(state.get("confidence_level") or "insufficient"),
+                has_gaps=bool(state.get("gaps")),
+                has_search_errors=bool(state.get("search_errors")),
+            )
+        elif not completion_summary:
+            completion_summary = STOP_REASON_MESSAGES.get(stop_reason, "")
+
         md_content, html_content, report_json = build_structured_report(
             task_id=state.get("task_id", ""),
             title=title,
@@ -39,12 +68,16 @@ def make_report_generation_node(deps: ResearchGraphDeps):
             evidence_items=[dict(e) for e in state.get("evidence_items", [])],
             duplicate_findings_removed=int(state.get("duplicate_findings_removed", 0)),
             truncated_sources_count=int(state.get("truncated_sources_count", 0)),
+            truncation_metrics=dict(state.get("truncation_metrics") or {}),
             extraction_failures=list(state.get("extraction_failures", [])),
             question_language=str(state.get("question_language", "unknown")),
             original_question=str(state.get("raw_question", "")),
             query_metadata=[dict(q) for q in state.get("executed_query_metadata", [])],
             source_language_summary=dict(state.get("source_language_summary") or {}),
             english_only_for_persian_question=bool(state.get("english_only_for_persian_question", False)),
+            stop_reason=stop_reason,
+            research_outcome=research_outcome,
+            completion_summary=completion_summary,
             quote_metrics={
                 "verbatim_exact_quotes_count": int(state.get("verbatim_exact_quotes_count", 0)),
                 "normalized_quotes_count": int(state.get("normalized_quotes_count", 0)),
@@ -68,6 +101,9 @@ def make_report_generation_node(deps: ResearchGraphDeps):
             "report_markdown": md_content,
             "report_html": html_content,
             "report_json": report_json,
+            "stop_reason": stop_reason,
+            "research_outcome": research_outcome,
+            "completion_summary": completion_summary,
             "current_stage": "report_generation",
             "progress": 94,
             "stage_history": [*state.get("stage_history", []), "report_generation"],
@@ -80,16 +116,78 @@ def make_report_generation_node(deps: ResearchGraphDeps):
 def make_completion_node(deps: ResearchGraphDeps):
     async def completion_node(state: ResearchGraphState) -> dict[str, Any]:
         if state.get("cancelled"):
-            ev = await notify(deps, "completion", "warning", "Research task cancelled.", 100)
+            reason, outcome, summary = resolve_stop_reason_and_outcome(cancelled=True)
+            ev = await notify(
+                deps,
+                "completion",
+                "warning",
+                summary,
+                100,
+                {"stop_reason": reason, "research_outcome": outcome},
+            )
             return {
                 "status": "cancelled",
+                "stop_reason": reason,
+                "research_outcome": outcome,
+                "completion_summary": summary,
                 "current_stage": "cancelled",
                 "stage_history": [*state.get("stage_history", []), "cancelled"],
                 "events": [*state.get("events", []), ev],
             }
-        ev = await notify(deps, "completion", "info", "Research workflow completed successfully.", 100)
+        existing_stop = str(state.get("stop_reason") or "").strip()
+        if existing_stop:
+            reason = existing_stop
+            outcome = str(state.get("research_outcome") or "")
+            summary = str(state.get("completion_summary") or "") or STOP_REASON_MESSAGES.get(
+                reason, f"Research execution finished ({reason})."
+            )
+            if not outcome:
+                _, outcome, _ = resolve_stop_reason_and_outcome(
+                    cancelled=False,
+                    provider_configured=deps.search_provider.is_configured(),
+                    needs_more_research=bool(state.get("needs_more_research", False)),
+                    iteration=int(state.get("iteration", 0)),
+                    max_iterations=int(state.get("max_iterations", 2)),
+                    searches_executed=int(state.get("searches_executed", 0)),
+                    max_searches=int(state.get("max_searches", 12)),
+                    has_new_queries=bool(state.get("pending_queries")),
+                    findings_count=len(state.get("findings", [])),
+                    supported_or_partial_count=count_supported_or_partial_findings(state),
+                    confidence_level=str(state.get("confidence_level") or "insufficient"),
+                    has_gaps=bool(state.get("gaps")),
+                    has_search_errors=bool(state.get("search_errors")),
+                )
+        else:
+            reason, outcome, summary = resolve_stop_reason_and_outcome(
+                cancelled=False,
+                provider_configured=deps.search_provider.is_configured(),
+                needs_more_research=bool(state.get("needs_more_research", False)),
+                iteration=int(state.get("iteration", 0)),
+                max_iterations=int(state.get("max_iterations", 2)),
+                searches_executed=int(state.get("searches_executed", 0)),
+                max_searches=int(state.get("max_searches", 12)),
+                has_new_queries=bool(state.get("pending_queries")),
+                findings_count=len(state.get("findings", [])),
+                supported_or_partial_count=count_supported_or_partial_findings(state),
+                confidence_level=str(state.get("confidence_level") or "insufficient"),
+                has_gaps=bool(state.get("gaps")),
+                has_search_errors=bool(state.get("search_errors")),
+            )
+
+        severity = "info" if outcome == "sufficient" else "warning"
+        ev = await notify(
+            deps,
+            "completion",
+            severity,
+            summary,
+            100,
+            {"stop_reason": reason, "research_outcome": outcome},
+        )
         return {
             "status": "completed",
+            "stop_reason": reason,
+            "research_outcome": outcome,
+            "completion_summary": summary,
             "current_stage": "completed",
             "progress": 100,
             "stage_history": [*state.get("stage_history", []), "completed"],

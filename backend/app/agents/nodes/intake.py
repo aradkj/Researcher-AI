@@ -52,6 +52,7 @@ def make_intake_node(deps: ResearchGraphDeps):
             "limitations": state.get("limitations", []),
             "duplicate_findings_removed": state.get("duplicate_findings_removed", 0),
             "truncated_sources_count": state.get("truncated_sources_count", 0),
+            "truncation_metrics": dict(state.get("truncation_metrics") or {}),
             "extraction_failures": state.get("extraction_failures", []),
             "verbatim_exact_quotes_count": state.get("verbatim_exact_quotes_count", 0),
             "normalized_quotes_count": state.get("normalized_quotes_count", 0),

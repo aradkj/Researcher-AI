@@ -14,13 +14,24 @@ from app.agents.nodes.common import (
 from app.agents.prompts.templates import build_synthesis_prompt
 from app.agents.state import ResearchGraphState
 
+_MAX_SYNTHESIS_VERIFIED = 20
+_MAX_SYNTHESIS_CONTRADICTED = 10
+_MAX_SYNTHESIS_UNVERIFIED = 10
+
 
 def make_synthesis_node(deps: ResearchGraphDeps):
     async def synthesis_node(state: ResearchGraphState) -> dict[str, Any]:
         if should_abort(state, deps):
             return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
         findings = list(state.get("findings", []))
+        truncation_metrics: dict[str, Any] = dict(state.get("truncation_metrics") or {})
         if not findings:
+            truncation_metrics["synthesis"] = {
+                "stage": "synthesis",
+                "verified": {"eligible_count": 0, "selected_count": 0, "omitted_count": 0, "limit": _MAX_SYNTHESIS_VERIFIED},
+                "contradicted": {"eligible_count": 0, "selected_count": 0, "omitted_count": 0, "limit": _MAX_SYNTHESIS_CONTRADICTED},
+                "unverified": {"eligible_count": 0, "selected_count": 0, "omitted_count": 0, "limit": _MAX_SYNTHESIS_UNVERIFIED},
+            }
             summary = (
                 "No verified external evidence was retrieved for this research question, "
                 "so definitive conclusions could not be established."
@@ -39,6 +50,7 @@ def make_synthesis_node(deps: ResearchGraphDeps):
             return {
                 "executive_summary": summary,
                 "synthesis_notes": notes,
+                "truncation_metrics": truncation_metrics,
                 "current_stage": "synthesis",
                 "progress": 86,
                 "stage_history": [*state.get("stage_history", []), "synthesis"],
@@ -54,25 +66,49 @@ def make_synthesis_node(deps: ResearchGraphDeps):
         unverified = [
             f
             for f in findings
-            if f.get("verification_status") in {"unsupported", "unverifiable", None, ""}
+            if f.get("verification_status") not in {"supported", "partially_supported", "contradicted"}
         ]
+        sel_verified = verified[:_MAX_SYNTHESIS_VERIFIED]
+        sel_contradicted = contradicted[:_MAX_SYNTHESIS_CONTRADICTED]
+        sel_unverified = unverified[:_MAX_SYNTHESIS_UNVERIFIED]
+        truncation_metrics["synthesis"] = {
+            "stage": "synthesis",
+            "verified": {
+                "eligible_count": len(verified),
+                "selected_count": len(sel_verified),
+                "omitted_count": max(0, len(verified) - len(sel_verified)),
+                "limit": _MAX_SYNTHESIS_VERIFIED,
+            },
+            "contradicted": {
+                "eligible_count": len(contradicted),
+                "selected_count": len(sel_contradicted),
+                "omitted_count": max(0, len(contradicted) - len(sel_contradicted)),
+                "limit": _MAX_SYNTHESIS_CONTRADICTED,
+            },
+            "unverified": {
+                "eligible_count": len(unverified),
+                "selected_count": len(sel_unverified),
+                "omitted_count": max(0, len(unverified) - len(sel_unverified)),
+                "limit": _MAX_SYNTHESIS_UNVERIFIED,
+            },
+        }
 
         sections: list[str] = []
-        if verified:
+        if sel_verified:
             sections.append("VERIFIED / PARTIALLY SUPPORTED CLAIMS (may ground conclusions):")
-            for f in verified[:20]:
+            for f in sel_verified:
                 sections.append(
                     f"- [{f.get('verification_status')}] {f.get('claim')} (source: {f.get('source_url')})"
                 )
-        if contradicted:
+        if sel_contradicted:
             sections.append("\nCONTRADICTED CLAIMS (present both sides honestly; do NOT pick one arbitrarily):")
-            for f in contradicted[:10]:
+            for f in sel_contradicted:
                 sections.append(f"- [contradicted] {f.get('claim')} (source: {f.get('source_url')})")
-        if unverified:
+        if sel_unverified:
             sections.append(
                 "\nUNVERIFIED / UNSUPPORTED CLAIMS (DO NOT present as established facts; mention uncertainty only if relevant):"
             )
-            for f in unverified[:10]:
+            for f in sel_unverified:
                 sections.append(
                     f"- [{f.get('verification_status', 'unverifiable')}] {f.get('claim')} (source: {f.get('source_url')})"
                 )
@@ -102,6 +138,7 @@ def make_synthesis_node(deps: ResearchGraphDeps):
         return {
             "executive_summary": exec_summary,
             "synthesis_notes": notes,
+            "truncation_metrics": truncation_metrics,
             "current_stage": "synthesis",
             "progress": 86,
             "stage_history": [*state.get("stage_history", []), "synthesis"],

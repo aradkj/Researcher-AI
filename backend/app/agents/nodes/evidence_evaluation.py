@@ -15,6 +15,7 @@ from app.agents.prompts.templates import build_evaluation_prompt
 from app.agents.research_quality import VerificationResult, calibrate_confidence
 from app.agents.state import ResearchGraphState
 
+_MAX_EVALUATED_FINDINGS = 25
 _FRESHNESS_RE = re.compile(
     r"\b(latest|current|recent|today|yesterday|this year|new release|202[4-9])\b",
     re.IGNORECASE,
@@ -29,6 +30,16 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
         findings = list(state.get("findings", []))
         sources = list(state.get("sources", []))
         subquestions = list(state.get("subquestions", []))
+        truncation_metrics: dict[str, Any] = dict(state.get("truncation_metrics") or {})
+        selected_findings = findings[:_MAX_EVALUATED_FINDINGS]
+        omitted_findings_count = max(0, len(findings) - len(selected_findings))
+        truncation_metrics["evidence_evaluation"] = {
+            "stage": "evidence_evaluation",
+            "eligible_count": len(findings),
+            "selected_count": len(selected_findings),
+            "omitted_count": omitted_findings_count,
+            "limit": _MAX_EVALUATED_FINDINGS,
+        }
         if not findings:
             limitations = list(state.get("limitations", []))
             if "No verified external evidence could be collected for this question." not in limitations:
@@ -53,6 +64,7 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
                 "confidence_level": breakdown.level,
                 "confidence_score": breakdown.score,
                 "confidence_breakdown": breakdown.model_dump(),
+                "truncation_metrics": truncation_metrics,
                 "contradictions": list(state.get("contradictions", [])),
                 "gaps": subquestions,
                 "limitations": limitations,
@@ -67,7 +79,7 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
                 f"- [{f.get('claim_type')}/{f.get('verification_status', 'unverifiable')}] "
                 f"({float(f.get('confidence', 0.5)):.2f}) {f.get('claim')} [source: {f.get('source_url')}]"
             )
-            for f in findings[:25]
+            for f in selected_findings
         )
         prompt = build_evaluation_prompt(
             state["normalized_question"],
@@ -171,6 +183,7 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             "confidence_level": breakdown.level,
             "confidence_score": breakdown.score,
             "confidence_breakdown": breakdown.model_dump(),
+            "truncation_metrics": truncation_metrics,
             "pending_queries": follow_up,
             "pending_query_metadata": follow_up_meta,
             "needs_more_research": needs_more,
