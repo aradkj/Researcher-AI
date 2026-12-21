@@ -344,6 +344,21 @@ def build_structured_report(
         for lim in limitations:
             md_lines.append(f"- {lim}")
         md_lines.append("")
+    fresh_info = dict(freshness_summary or {})
+    if fresh_info:
+        md_lines.extend(
+            [
+                "### Source Freshness Summary",
+                "",
+                (
+                    f"- Temporal intent: `{fresh_info.get('temporal_intent', 'evergreen')}` | "
+                    f"fresh: `{fresh_info.get('fresh_count', 0)}`, "
+                    f"stale: `{fresh_info.get('stale_count', 0)}`, "
+                    f"unknown date: `{fresh_info.get('unknown_count', 0)}`"
+                ),
+                "",
+            ]
+        )
     synth_val = dict(synthesis_validation or {})
     synth_warnings = list(synth_val.get("warnings") or [])
     if synth_warnings:

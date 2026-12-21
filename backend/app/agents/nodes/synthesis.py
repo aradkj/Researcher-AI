@@ -118,14 +118,25 @@ def make_synthesis_node(deps: ResearchGraphDeps):
             wrap_untrusted_text("CONTRADICTIONS", "\n".join(state.get("contradictions", [])))
         ] if state.get("contradictions") else []
 
+        safe_gaps = (
+            [wrap_untrusted_text("GAPS", "\n".join(state.get("gaps", [])))]
+            if state.get("gaps")
+            else []
+        )
+        safe_limitations = (
+            [wrap_untrusted_text("LIMITATIONS", "\n".join(state.get("limitations", [])))]
+            if state.get("limitations")
+            else []
+        )
+
         prompt = build_synthesis_prompt(
             state["normalized_question"],
             state.get("objective", ""),
             state.get("subquestions", []),
             findings_block,
             safe_contradictions,
-            state.get("gaps", []),
-            state.get("limitations", []),
+            safe_gaps,
+            safe_limitations,
         )
         data = await call_llm_json(deps, state["model_name"], prompt)
         exec_summary = normalize_whitespace(str(data.get("executive_summary", "")))

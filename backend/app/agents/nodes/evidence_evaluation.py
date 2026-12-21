@@ -85,11 +85,16 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
                 for f in selected_findings
             ),
         )
+        safe_errors = (
+            [wrap_untrusted_text("SEARCH_ERRORS", "\n".join(state.get("search_errors", [])))]
+            if state.get("search_errors")
+            else []
+        )
         prompt = build_evaluation_prompt(
             state["normalized_question"],
             subquestions,
             findings_block,
-            state.get("search_errors", []),
+            safe_errors,
         )
         data = await call_llm_json(deps, state["model_name"], prompt)
 
@@ -141,6 +146,7 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             extraction_failures_count=len(state.get("extraction_failures", [])),
             truncated_sources_count=int(state.get("truncated_sources_count", 0)),
             requires_freshness=requires_freshness,
+            temporal_intent=temporal_intent,
         )
 
         raw_question = normalize_query_text(state.get("raw_question") or state.get("normalized_question", ""))

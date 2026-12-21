@@ -123,9 +123,9 @@ _ERROR_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|key|secret|password|auth)=)[^&#\s]+"
+            r"(?i)(?:[?&]|\b)(api[_-]?key|apikey|token|access[_-]?token|key|secret|password|auth)\s*[:=]\s*[^&#\s;,\"']+"
         ),
-        r"\1***REDACTED***",
+        r"\1=***REDACTED***",
     ),
     (
         re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{12,}|tvly-[A-Za-z0-9_\-]{12,}|BSA[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_\-]{20,})"),

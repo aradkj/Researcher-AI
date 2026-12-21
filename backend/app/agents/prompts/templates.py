@@ -25,7 +25,16 @@ SYSTEM_RESEARCHER = (
 
 def _neutralize_boundary_text(value: str, nonce: str) -> str:
     """Prevent untrusted text from forging the per-request delimiter boundary."""
-    return value.replace(nonce, "[boundary-token-removed]")
+    cleaned = value.replace(nonce, "[boundary-token-removed]")
+    # Neutralize fullwidth angle brackets and zero-width characters often used to spoof delimiters
+    cleaned = (
+        cleaned.replace("\uff1c", "<")
+        .replace("\uff1e", ">")
+        .replace("\u200b", "")
+        .replace("\u200d", "")
+        .replace("\ufeff", "")
+    )
+    return cleaned.replace(nonce, "[boundary-token-removed]")
 
 
 def wrap_untrusted_text(

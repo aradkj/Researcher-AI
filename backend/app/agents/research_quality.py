@@ -114,7 +114,7 @@ NUMBER_UNIT_RE = re.compile(
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 VERSION_RE = re.compile(
-    r"\b(?:(?:postgresql|postgres|python|node|react|version|ver\.?|v)\s*)(\d+(?:\.\d+)*)\b",
+    r"(?:\b(?:postgresql|postgres|python|node|react|version|ver\.?|v)|نسخه)\s*(\d+(?:\.\d+)*)\b",
     re.IGNORECASE,
 )
 ENTITY_RE = re.compile(r"\b[A-Z][A-Za-z0-9_-]{1,}(?:\s+[A-Z][A-Za-z0-9_-]{1,}){0,2}\b")
@@ -966,6 +966,8 @@ def calibrate_confidence(
     extraction_failures_count: int = 0,
     truncated_sources_count: int = 0,
     requires_freshness: bool = False,
+    temporal_intent: str = "evergreen",
+    reference_date: date | None = None,
 ) -> ConfidenceBreakdown:
     """Compute a strictly deterministic, explainable confidence score & level.
 
@@ -1057,16 +1059,37 @@ def calibrate_confidence(
     if extraction_failures_count > 0 or truncated_sources_count > 0:
         penalties["incomplete_extraction"] = 0.08
 
-    if requires_freshness and not any(s.get("published_date") for s in sources):
-        penalties["missing_publication_dates"] = 0.05
+    all_stale_for_time_sensitive = False
+    effective_intent = temporal_intent if temporal_intent != "evergreen" else ("recent" if requires_freshness else "evergreen")
+    if effective_intent in {"current", "recent"} and sources:
+        freshness_evals = [
+            evaluate_source_freshness(
+                s.get("published_date"),
+                reference_date=reference_date,
+                temporal_intent=effective_intent,
+            )
+            for s in sources
+        ]
+        fresh_n = sum(1 for fe in freshness_evals if fe["status"] == "fresh")
+        stale_n = sum(1 for fe in freshness_evals if fe["status"] == "stale")
+        unknown_n = sum(1 for fe in freshness_evals if fe["status"] in {"unknown", "invalid"})
+        if stale_n > 0 and fresh_n == 0:
+            penalties["stale_sources"] = 0.22
+            all_stale_for_time_sensitive = True
+        elif stale_n > 0 and fresh_n > 0:
+            penalties["mixed_freshness"] = round(0.12 * (stale_n / (fresh_n + stale_n)), 4)
+        elif unknown_n == len(sources):
+            penalties["missing_publication_dates"] = 0.08
 
     score = max(0.0, min(1.0, raw_score - sum(penalties.values())))
 
-    # Hard safety caps so unsupported/contradicted/single-source research can NEVER be HIGH
+    # Hard safety caps so unsupported/contradicted/single-source/all-stale research can NEVER be HIGH
     if supported == 0 and partial == 0:
         score = min(score, 0.25)
     elif contradicted > 0 or contradictions_count > 0:
         score = min(score, 0.64)
+    elif all_stale_for_time_sensitive:
+        score = min(score, 0.69)
     elif independent_domains <= 1:
         score = min(score, 0.74)
     elif unsupported > 0 or partial > 0:
@@ -1115,7 +1138,7 @@ def select_relevant_chunks(
     *,
     max_chunks: int = 4,
 ) -> tuple[list[SourceChunk], bool]:
-    """Select up to `max_chunks` keeping chunk 0 (intro/context) + highest query-overlap chunks.
+    """Select up to `max_chunks` keeping chunk 0 (intro), optional last chunk (conclusion), + top query-overlap chunks.
 
     Restores original deterministic document order. Returns `(selected, was_truncated)`.
     """
@@ -1127,6 +1150,7 @@ def select_relevant_chunks(
         return list(chunks[:cap]), True
 
     selected_indices: set[int] = {0}
+    last_idx = len(chunks) - 1
     scored = sorted(
         ((len(q_toks & content_tokens(c.text)), -idx, idx) for idx, c in enumerate(chunks) if idx != 0),
         reverse=True,
@@ -1135,26 +1159,38 @@ def select_relevant_chunks(
         if len(selected_indices) >= cap:
             break
         selected_indices.add(idx)
+    # Preserve conclusion/last chunk when room remains and last chunk is substantive
+    if cap >= 3 and last_idx not in selected_indices and len(content_tokens(chunks[last_idx].text)) >= 5:
+        drop_candidates = [i for i in selected_indices if i != 0]
+        if drop_candidates:
+            worst = min(drop_candidates, key=lambda i: len(q_toks & content_tokens(chunks[i].text)))
+            if len(q_toks & content_tokens(chunks[worst].text)) == 0:
+                selected_indices.remove(worst)
+                selected_indices.add(last_idx)
     return [chunks[i] for i in sorted(selected_indices)], True
 
 
 _FA_CURRENT_RE = re.compile(r"(?:جدیدترین|امروز|در\s+حال\s+حاضر|فعلی|آخرین\s+نسخه|همین\s+الان)")
-_FA_RECENT_RE = re.compile(r"(?:اخیر|امسال|جدید|این\s+سال|اخیراً)")
+_FA_RECENT_RE = re.compile(r"(?:اخیر|امسال|این\s+سال|اخیراً)")
 _FA_HIST_RE = re.compile(r"(?:تاریخی|تاریخچه|قدیمی|در\s+سال|گذشته)")
 _EN_CURRENT_RE = re.compile(r"\b(?:latest|current|currently|today|yesterday|now|right now)\b", re.IGNORECASE)
-_EN_RECENT_RE = re.compile(r"\b(?:recent|recently|this year|new release|202[4-9])\b", re.IGNORECASE)
+_EN_RECENT_RE = re.compile(r"\b(?:recent|recently|this year|202[4-9])\b", re.IGNORECASE)
 _EN_HIST_RE = re.compile(r"\b(?:history|historical|originally|in\s+19\d{2}|in\s+20[01]\d)\b", re.IGNORECASE)
 
 
 def detect_temporal_intent(question: str) -> Literal["current", "recent", "historical", "version_specific", "evergreen"]:
-    """Detect temporal research intent across Persian and English questions."""
+    """Detect temporal research intent across Persian and English questions.
+
+    Preserves version-specific and historical distinctions instead of labeling every
+    occurrence of 'new' / 'جدید' as a request for current information.
+    """
     q = normalize_digits(question or "")
+    if _EN_HIST_RE.search(q) or _FA_HIST_RE.search(q):
+        return "historical"
     if _EN_CURRENT_RE.search(q) or _FA_CURRENT_RE.search(q):
         return "current"
     if _EN_RECENT_RE.search(q) or _FA_RECENT_RE.search(q):
         return "recent"
-    if _EN_HIST_RE.search(q) or _FA_HIST_RE.search(q):
-        return "historical"
     if extract_versions(q):
         return "version_specific"
     return "evergreen"
@@ -1247,6 +1283,12 @@ def detect_syndicated_sources(sources: Sequence[dict[str, Any]]) -> dict[str, An
 _URL_IN_PROSE_RE = re.compile(r"https?://[^\s)\]>\"']+")
 
 
+_QUALITATIVE_OVERCLAIM_RE = re.compile(
+    r"(?:\b(?:more\s+reliable|more\s+secure|faster\s+than|significantly\s+improves?|suitable\s+for\s+enterprise|superior\s+to|always\s+better)\b|قابل\s+اعتمادتر|امن[\u200c ]?تر|سریع[\u200c ]?تر\s+از|به[\u200c ]?طور\s+قابل\s+توجهی\s+بهبود|مناسب\s+سازمانی)",
+    re.IGNORECASE,
+)
+
+
 def validate_synthesis_prose(
     *,
     executive_summary: str,
@@ -1256,9 +1298,9 @@ def validate_synthesis_prose(
     evidence_items: Sequence[dict[str, Any]],
     findings: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Deterministically validate URLs, numeric values, and dates inside synthesized prose.
+    """Deterministically validate URLs, unit-aware numbers, bounds, dates, and qualitative claims.
 
-    Preserves original prose for auditability and clearly distinguishes URL validity from claim validity.
+    Preserves original prose for auditability and emits structured claim-to-evidence trace records.
     """
     combined = "\n".join([executive_summary, synthesis_notes, *key_takeaways]).strip()
     if not combined:
@@ -1267,7 +1309,10 @@ def validate_synthesis_prose(
             "validated_urls": [],
             "fabricated_urls": [],
             "unvalidated_numbers": [],
+            "unit_mismatch_warnings": [],
             "unvalidated_dates": [],
+            "qualitative_warnings": [],
+            "claims_trace": [],
             "warnings": [],
         }
 
@@ -1293,9 +1338,13 @@ def validate_synthesis_prose(
             fabricated_urls.append(u)
 
     corpus_parts: list[str] = []
+    ev_by_id: dict[str, str] = {}
     for e in evidence_items:
-        corpus_parts.append(str(e.get("exact_excerpt") or ""))
-        corpus_parts.append(str(e.get("statement") or ""))
+        eid = str(e.get("evidence_id") or "")
+        etxt = f"{e.get('exact_excerpt') or ''} {e.get('statement') or ''}".strip()
+        if eid and etxt:
+            ev_by_id[eid] = etxt
+        corpus_parts.append(etxt)
         if e.get("published_date"):
             corpus_parts.append(str(e["published_date"]))
     for f in findings:
@@ -1307,7 +1356,10 @@ def validate_synthesis_prose(
             corpus_parts.append(str(s["published_date"]))
     corpus = normalize_digits(" ".join(corpus_parts))
 
-    corpus_nums = {v for v, _ in extract_numbers_and_units(corpus)}
+    corpus_pairs = set(extract_numbers_and_units(corpus))
+    corpus_vals_by_val: dict[str, set[str]] = {}
+    for v, u in corpus_pairs:
+        corpus_vals_by_val.setdefault(v, set()).add(u)
     corpus_dates = set(extract_dates_and_years(corpus))
 
     prose_dates = extract_dates_and_years(combined)
@@ -1315,21 +1367,75 @@ def validate_synthesis_prose(
 
     prose_nums = extract_numbers_and_units(combined)
     unvalidated_numbers: list[str] = []
+    unit_mismatch_warnings: list[str] = []
     seen_num_lbl: set[str] = set()
     for val, unit in prose_nums:
         if val in corpus_dates or val in unvalidated_dates:
             continue
         if not unit and len(val) == 1:
-            # Skip bare single-digit list numbering in prose
+            continue
+        if (val, unit) in corpus_pairs:
             continue
         lbl = f"{val}{unit}"
-        if val not in corpus_nums and lbl not in seen_num_lbl:
+        if val in corpus_vals_by_val and unit:
+            ev_units = sorted(u or "(unitless)" for u in corpus_vals_by_val[val])
+            msg = f"Unit mismatch for '{val}': prose uses '{unit}' while evidence uses {ev_units}."
+            if msg not in unit_mismatch_warnings:
+                unit_mismatch_warnings.append(msg)
+        if lbl not in seen_num_lbl:
             seen_num_lbl.add(lbl)
             unvalidated_numbers.append(lbl)
+
+    # Check qualitative overclaims and build bounded sentence-level claim trace records
+    qualitative_warnings: list[str] = []
+    claims_trace: list[dict[str, Any]] = []
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?؟])\s+|\n+", combined) if len(s.strip()) >= 12]
+    for idx, sent in enumerate(sentences[:25], start=1):
+        sent_urls = [u.rstrip(".,;:") for u in _URL_IN_PROSE_RE.findall(sent)]
+        sent_bad_urls = [u for u in sent_urls if u in fabricated_urls]
+        sent_nums = [(v, u) for v, u in extract_numbers_and_units(sent) if (u or len(v) > 1) and v not in corpus_dates]
+        sent_bad_nums = [f"{v}{u}" for v, u in sent_nums if (v, u) not in corpus_pairs]
+        sent_bad_dates = [d for d in extract_dates_and_years(sent) if d not in corpus_dates]
+        has_bound_issue = any(has_numeric_bound_conflict(sent, et) for et in ev_by_id.values()) if sent_nums else False
+        is_qual_overclaim = bool(_QUALITATIVE_OVERCLAIM_RE.search(sent))
+        matched_ev_ids: list[str] = []
+        s_toks = content_tokens(sent)
+        if s_toks:
+            for eid, etxt in ev_by_id.items():
+                e_toks = content_tokens(etxt)
+                if e_toks and (len(s_toks & e_toks) / max(1, len(s_toks))) >= 0.45:
+                    matched_ev_ids.append(eid)
+
+        if sent_bad_urls:
+            c_status = "citation_invalid"
+        elif sent_bad_nums or has_bound_issue:
+            c_status = "numeric_mismatch"
+        elif sent_bad_dates:
+            c_status = "temporal_mismatch"
+        elif is_qual_overclaim and not matched_ev_ids:
+            c_status = "unverifiable"
+            qualitative_warnings.append(f"Qualitative claim lacks direct evidence: {sent[:120]}")
+        elif matched_ev_ids:
+            c_status = "traceable"
+        else:
+            c_status = "unsupported"
+
+        if sent_urls or sent_nums or sent_bad_dates or is_qual_overclaim:
+            claims_trace.append(
+                {
+                    "claim_id": _stable_id("pcl", str(idx), sent[:64]),
+                    "text": sent[:260],
+                    "status": c_status,
+                    "supporting_evidence_ids": matched_ev_ids[:5],
+                    "cited_urls": sent_urls[:5],
+                }
+            )
 
     warnings: list[str] = []
     if fabricated_urls:
         warnings.append(f"Synthesis cited {len(fabricated_urls)} URL(s) not present in collected sources.")
+    if unit_mismatch_warnings:
+        warnings.append(f"Synthesis had {len(unit_mismatch_warnings)} numeric unit mismatch(es).")
     if unvalidated_numbers:
         warnings.append(
             f"Synthesis introduced {len(unvalidated_numbers)} numeric value(s) not found in verified evidence."
@@ -1338,6 +1444,10 @@ def validate_synthesis_prose(
         warnings.append(
             f"Synthesis cited {len(unvalidated_dates)} date/year reference(s) not found in evidence metadata."
         )
+    if qualitative_warnings:
+        warnings.append(
+            f"Synthesis contained {len(qualitative_warnings)} unverified qualitative statement(s)."
+        )
 
     status = "warnings" if warnings else "ok"
     return {
@@ -1345,6 +1455,9 @@ def validate_synthesis_prose(
         "validated_urls": validated_urls,
         "fabricated_urls": fabricated_urls,
         "unvalidated_numbers": unvalidated_numbers[:15],
+        "unit_mismatch_warnings": unit_mismatch_warnings[:10],
         "unvalidated_dates": unvalidated_dates[:15],
+        "qualitative_warnings": qualitative_warnings[:10],
+        "claims_trace": claims_trace,
         "warnings": warnings,
     }

@@ -49,9 +49,15 @@ export function ReportDetailPage() {
     );
   }
 
-  const qLang = String((report.report_json as Record<string, unknown> | null)?.question_language ?? "");
+  const reportJson = (report.report_json as Record<string, unknown> | null) ?? {};
+  const qLang = String(reportJson.question_language ?? "");
   const isPersian = qLang === "fa" || /[\u0600-\u06FF]/.test(report.title || "");
   const reportDir = isPersian ? "rtl" : qLang === "mixed" ? "auto" : "ltr";
+  const stopReason = String(reportJson.stop_reason ?? "");
+  const researchOutcome = String(reportJson.research_outcome ?? "");
+  const freshness = (reportJson.freshness_summary as Record<string, unknown> | undefined) ?? undefined;
+  const synthVal = (reportJson.synthesis_validation as Record<string, unknown> | undefined) ?? undefined;
+  const synthWarnings = Array.isArray(synthVal?.warnings) ? (synthVal.warnings as string[]) : [];
 
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
@@ -90,8 +96,29 @@ export function ReportDetailPage() {
               View Task ({report.task_id})
             </Button>
           </Descriptions.Item>
+          {stopReason && (
+            <Descriptions.Item label="Outcome / Stop Reason" span={3}>
+              <StatusTag status={researchOutcome || stopReason} /> <span>{stopReason}</span>
+            </Descriptions.Item>
+          )}
+          {freshness && (
+            <Descriptions.Item label="Freshness" span={3}>
+              Intent: {String(freshness.temporal_intent ?? "evergreen")} | Fresh:{" "}
+              {String(freshness.fresh_count ?? 0)} | Stale: {String(freshness.stale_count ?? 0)} | Unknown:{" "}
+              {String(freshness.unknown_count ?? 0)}
+            </Descriptions.Item>
+          )}
         </Descriptions>
       </Card>
+
+      {synthWarnings.length > 0 && (
+        <Alert
+          type="warning"
+          showIcon
+          message="Synthesis Validation Warnings"
+          description={synthWarnings.join(" ")}
+        />
+      )}
 
       <Card>
         <Tabs
