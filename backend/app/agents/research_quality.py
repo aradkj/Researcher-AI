@@ -852,7 +852,7 @@ def verify_claim_against_evidence(
                 and num_ok
                 and temp_ok
                 and not clause_overstated
-                and ev.get("excerpt_verified", True)
+                and _is_excerpt_verified(ev)
                 and ev_id
             ):
                 matched_ids.append(ev_id)
@@ -1304,6 +1304,13 @@ _CLAIM_TRACE_STATUSES: tuple[str, ...] = (
 _MAX_SYNTHESIS_TRACE_CLAIMS = 40
 
 
+def _is_excerpt_verified(record: Any) -> bool:
+    """Fail-closed check: ONLY explicit boolean True qualifies evidence as verified."""
+    if not isinstance(record, dict):
+        return False
+    return record.get("excerpt_verified") is True
+
+
 def _empty_status_counts() -> dict[str, int]:
     counts: dict[str, int] = {"total": 0}
     for s in _CLAIM_TRACE_STATUSES:
@@ -1320,7 +1327,7 @@ def validate_synthesis_prose(
     evidence_items: Sequence[dict[str, Any]],
     findings: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Claim-Level Evidence Attribution V2 (deterministic, evidence-specific).
+    """Claim-Level Evidence Attribution V2 (deterministic, fail-closed, evidence-specific).
 
     Decomposes executive_summary, synthesis_notes, and key_takeaways into individual
     traceable statements and validates every claim ONLY against compatible candidate
@@ -1340,6 +1347,13 @@ def validate_synthesis_prose(
             "status_counts": _empty_status_counts(),
             "claims_trace": [],
             "warnings": [],
+            "total_claims_detected": 0,
+            "claims_validated_count": 0,
+            "claims_omitted_count": 0,
+            "claims_requiring_review_count": 0,
+            "validation_limit": _MAX_SYNTHESIS_TRACE_CLAIMS,
+            "validation_truncated": False,
+            "validation_complete": True,
             "truncated_claims_count": 0,
         }
 
@@ -1364,9 +1378,11 @@ def validate_synthesis_prose(
         else:
             fabricated_urls.append(u)
 
-    # Index actual evidence records individually (preserving source URL & published_date per item)
+    # Index actual evidence records individually (fail-closed on malformed records & excerpt_verified)
     ev_records: list[dict[str, Any]] = []
     for e in evidence_items:
+        if not isinstance(e, dict):
+            continue
         eid = str(e.get("evidence_id") or "").strip()
         etxt = f"{e.get('exact_excerpt') or ''} {e.get('statement') or ''}".strip()
         if not eid or not etxt:
@@ -1391,7 +1407,7 @@ def validate_synthesis_prose(
                 "tokens": content_tokens(etxt),
                 "nums": set(extract_numbers_and_units(full_text)),
                 "dates": set(extract_dates_and_years(full_text)),
-                "excerpt_verified": bool(e.get("excerpt_verified", True)),
+                "excerpt_verified": _is_excerpt_verified(e),
             }
         )
 
@@ -1454,6 +1470,9 @@ def validate_synthesis_prose(
         claim_temp_mismatches: list[str] = []
         has_topic_overlap = False
         all_candidates_unverified_quote = bool(candidates) and not any(r["excerpt_verified"] for r in candidates)
+        causal_overclaim = False
+        sub_clauses = decompose_claim(sent_no_urls)
+        partial_compound = False
 
         for rec in candidates:
             overlap = (
@@ -1483,6 +1502,10 @@ def validate_synthesis_prose(
                     associated_urls.append(rec["source_url"])
                 continue
 
+            if has_causality(sent_no_urls) and has_correlation(rec["text"]) and not has_causality(rec["text"]):
+                causal_overclaim = True
+                continue
+
             if (
                 overlap >= 0.45
                 and num_ok
@@ -1490,6 +1513,18 @@ def validate_synthesis_prose(
                 and rec["excerpt_verified"]
                 and not (is_qual_overclaim and overlap < 0.70)
             ):
+                if len(sub_clauses) > 1:
+                    # Verify every sub-clause of a compound claim is actually covered
+                    all_clauses_covered = all(
+                        (
+                            content_tokens(cl)
+                            and rec["tokens"]
+                            and (len(content_tokens(cl) & rec["tokens"]) / max(1, len(content_tokens(cl)))) >= 0.45
+                        )
+                        for cl in sub_clauses
+                    )
+                    if not all_clauses_covered:
+                        partial_compound = True
                 supporting_ids.append(rec["evidence_id"])
                 if rec["source_url"] and rec["source_url"] not in associated_urls:
                     associated_urls.append(rec["source_url"])
@@ -1518,12 +1553,19 @@ def validate_synthesis_prose(
             c_status = "contradicted"
             explanation = f"Contradicted by compatible evidence record(s): {', '.join(contradicting_ids[:3])}."
         elif supporting_ids:
-            c_status = "partially_supported" if (claim_num_mismatches or claim_temp_mismatches) else "supported"
-            explanation = (
-                f"Matched {len(supporting_ids)} verified evidence record(s) directly."
-                if c_status == "supported"
-                else "Partially matched; some candidate evidence carried numeric/temporal differences."
-            )
+            if partial_compound:
+                c_status = "partially_supported"
+                explanation = "Compound claim is only partially covered by matched evidence; remaining clause(s) require verification."
+            elif claim_num_mismatches or claim_temp_mismatches:
+                c_status = "partially_supported"
+                explanation = "Partially matched; some candidate evidence carried numeric/temporal differences."
+            else:
+                c_status = "supported"
+                explanation = f"Matched {len(supporting_ids)} verified evidence record(s) directly."
+        elif causal_overclaim:
+            c_status = "unverifiable"
+            qualitative_warnings.append(f"Causal claim overstates correlational evidence: {sent[:120]}")
+            explanation = "Claim asserts causation while candidate evidence states correlation only."
         elif claim_num_mismatches or (sent_nums and candidates):
             c_status = "numeric_mismatch"
             explanation = (
@@ -1603,6 +1645,9 @@ def validate_synthesis_prose(
             f"{truncated_claims_count} synthesis sentence(s) exceeded trace limit ({_MAX_SYNTHESIS_TRACE_CLAIMS})."
         )
 
+    claims_requiring_review_count = (
+        max(0, status_counts["total"] - status_counts["supported"]) + truncated_claims_count
+    )
     status = "warnings" if warnings else "ok"
     return {
         "status": status,
@@ -1616,5 +1661,12 @@ def validate_synthesis_prose(
         "status_counts": status_counts,
         "claims_trace": claims_trace,
         "warnings": warnings,
+        "total_claims_detected": len(raw_sentences),
+        "claims_validated_count": len(sentences),
+        "claims_omitted_count": truncated_claims_count,
+        "claims_requiring_review_count": claims_requiring_review_count,
+        "validation_limit": _MAX_SYNTHESIS_TRACE_CLAIMS,
+        "validation_truncated": truncated_claims_count > 0,
+        "validation_complete": truncated_claims_count == 0,
         "truncated_claims_count": truncated_claims_count,
     }

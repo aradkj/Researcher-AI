@@ -366,9 +366,13 @@ def build_structured_report(
         md_lines.append("### Synthesis Claim-Level Validation (V2)")
         md_lines.append("")
         if isinstance(synth_counts, dict) and int(synth_counts.get("total", 0)) > 0:
+            total_det = int(synth_val.get("total_claims_detected") or synth_counts.get("total") or 0)
+            val_cnt = int(synth_val.get("claims_validated_count") or synth_counts.get("total") or 0)
+            omit_cnt = int(synth_val.get("claims_omitted_count") or synth_val.get("truncated_claims_count") or 0)
+            is_complete = bool(synth_val.get("validation_complete", omit_cnt == 0))
             md_lines.append(
                 f"- Method: `{synth_val.get('verification_method', 'claim_local_deterministic_v2')}` | "
-                f"total: `{synth_counts.get('total', 0)}`, "
+                f"complete: `{is_complete}` (`{val_cnt}/{total_det}` validated, `{omit_cnt}` omitted) | "
                 f"supported: `{synth_counts.get('supported', 0)}`, "
                 f"partial: `{synth_counts.get('partially_supported', 0)}`, "
                 f"unsupported: `{synth_counts.get('unsupported', 0)}`, "

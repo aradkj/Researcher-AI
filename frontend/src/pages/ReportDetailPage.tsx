@@ -10,6 +10,14 @@ import type { ReportDetail } from "../types/api";
 
 const { Title, Text } = Typography;
 
+function getStableClaimRowKey(row: Record<string, unknown>, index: number): string {
+  const claimId = typeof row.claim_id === "string" ? row.claim_id.trim() : "";
+  if (claimId) return claimId;
+  const text = typeof row.text === "string" ? row.text.trim() : "";
+  if (text) return `legacy-${text.slice(0, 64)}-${index}`;
+  return `claim-row-${index}`;
+}
+
 export function ReportDetailPage() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -59,9 +67,24 @@ export function ReportDetailPage() {
   const synthVal = (reportJson.synthesis_validation as Record<string, unknown> | undefined) ?? undefined;
   const synthWarnings = Array.isArray(synthVal?.warnings) ? (synthVal.warnings as string[]) : [];
   const synthCounts = (synthVal?.status_counts as Record<string, number> | undefined) ?? undefined;
-  const claimsTrace = Array.isArray(synthVal?.claims_trace)
+  const rawClaimsTrace = Array.isArray(synthVal?.claims_trace)
     ? (synthVal.claims_trace as Array<Record<string, unknown>>)
     : [];
+  const claimsTrace = rawClaimsTrace.map((row, idx) => ({
+    ...row,
+    row_key: getStableClaimRowKey(row, idx),
+  }));
+  const omittedClaimsCount = Number(
+    synthVal?.claims_omitted_count ?? synthVal?.truncated_claims_count ?? 0,
+  );
+  const totalClaimsDetected = Number(
+    synthVal?.total_claims_detected ?? synthCounts?.total ?? claimsTrace.length,
+  );
+  const claimsValidatedCount = Number(
+    synthVal?.claims_validated_count ?? synthCounts?.total ?? claimsTrace.length,
+  );
+  const validationTruncated =
+    Boolean(synthVal?.validation_truncated) || omittedClaimsCount > 0;
 
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
@@ -125,10 +148,35 @@ export function ReportDetailPage() {
       )}
 
       {synthVal && (synthCounts || claimsTrace.length > 0) && (
-        <Card size="small" title="Claim-Level Evidence Validation (V2)" dir={reportDir}>
+        <Card
+          size="small"
+          title="Claim-Level Evidence Validation (V2)"
+          extra={
+            validationTruncated ? (
+              <Tag color="orange" aria-label={`Incomplete validation: ${omittedClaimsCount} omitted`}>
+                Incomplete ({omittedClaimsCount} omitted)
+              </Tag>
+            ) : (
+              <Tag color="blue" aria-label="All detected claims evaluated">
+                Complete ({claimsValidatedCount}/{totalClaimsDetected})
+              </Tag>
+            )
+          }
+          dir={reportDir}
+        >
+          {validationTruncated && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="Incomplete Claim-Level Validation"
+              description={`Validated ${claimsValidatedCount} of ${totalClaimsDetected} detected claims (${omittedClaimsCount} omitted beyond validation limit).`}
+            />
+          )}
           {synthCounts && (
             <Space wrap size={[6, 6]} style={{ marginBottom: claimsTrace.length > 0 ? 12 : 0 }}>
-              <Tag>Total: {synthCounts.total ?? claimsTrace.length}</Tag>
+              <Tag>Detected: {totalClaimsDetected}</Tag>
+              <Tag>Validated: {claimsValidatedCount}</Tag>
               <Tag color="green">Supported: {synthCounts.supported ?? 0}</Tag>
               <Tag color="gold">Partial: {synthCounts.partially_supported ?? 0}</Tag>
               <Tag color="orange">Unsupported: {synthCounts.unsupported ?? 0}</Tag>
@@ -143,7 +191,7 @@ export function ReportDetailPage() {
           {claimsTrace.length > 0 ? (
             <Table
               size="small"
-              rowKey={(row) => String(row.claim_id ?? row.text ?? Math.random())}
+              rowKey="row_key"
               pagination={{ pageSize: 10, hideOnSinglePage: true }}
               dataSource={claimsTrace}
               columns={[

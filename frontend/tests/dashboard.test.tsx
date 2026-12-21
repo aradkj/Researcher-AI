@@ -422,4 +422,56 @@ describe("ReportDetailPage (Wave 4.9)", () => {
       expect(screen.queryByText("Claim-Level Evidence Validation (V2)")).not.toBeInTheDocument();
     });
   });
+
+  it("renders incomplete validation warning when claims are omitted beyond limit", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "rep-trunc-1",
+          task_id: "task-trunc",
+          title: "Truncated Validation Report",
+          confidence_level: "medium",
+          confidence_score: 0.6,
+          sources_count: 1,
+          findings_count: 1,
+          generated_at: "2026-12-21T12:00:00Z",
+          markdown_content: "Body",
+          markdown_path: null,
+          html_path: null,
+          json_path: null,
+          report_json: {
+            question_language: "en",
+            synthesis_validation: {
+              status: "warnings",
+              total_claims_detected: 45,
+              claims_validated_count: 40,
+              claims_omitted_count: 5,
+              validation_truncated: true,
+              validation_complete: false,
+              status_counts: { total: 40, supported: 40 },
+              claims_trace: [{ text: "Legacy row without claim_id", status: "supported" }],
+              warnings: ["5 synthesis sentence(s) exceeded trace limit (40)."],
+            },
+          },
+        }),
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/reports/rep-trunc-1"]}>
+        <Routes>
+          <Route path="/reports/:id" element={<ReportDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Incomplete (5 omitted)")).toBeInTheDocument();
+      expect(screen.getByText("Incomplete Claim-Level Validation")).toBeInTheDocument();
+      expect(screen.getByText("Legacy row without claim_id")).toBeInTheDocument();
+    });
+  });
 });
