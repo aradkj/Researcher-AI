@@ -174,7 +174,7 @@ def test_validate_synthesis_prose_catches_unit_mismatch_bound_conflict_and_quali
         }
     ]
     res = validate_synthesis_prose(
-        executive_summary="The migration takes 3 years and saves at least 50%.",
+        executive_summary="Latency dropped to 3 years and savings reached at least 50%.",
         synthesis_notes="This platform is more reliable and suitable for enterprise workloads.",
         key_takeaways=["See https://docs.example/perf for details."],
         sources=sources,
@@ -185,7 +185,7 @@ def test_validate_synthesis_prose_catches_unit_mismatch_bound_conflict_and_quali
     assert res["unit_mismatch_warnings"]
     assert res["qualitative_warnings"]
     statuses = [c["status"] for c in res["claims_trace"]]
-    assert "numeric_mismatch" in statuses
+    assert any(s in {"numeric_mismatch", "contradicted"} for s in statuses)
     assert "unverifiable" in statuses
 
 

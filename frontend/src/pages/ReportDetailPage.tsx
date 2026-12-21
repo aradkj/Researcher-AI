@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Card, Descriptions, Space, Spin, Tabs, Typography } from "antd";
+import { Alert, Button, Card, Descriptions, Space, Spin, Table, Tabs, Tag, Typography } from "antd";
 import { ArrowLeftOutlined, DownloadOutlined } from "@ant-design/icons";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -58,6 +58,10 @@ export function ReportDetailPage() {
   const freshness = (reportJson.freshness_summary as Record<string, unknown> | undefined) ?? undefined;
   const synthVal = (reportJson.synthesis_validation as Record<string, unknown> | undefined) ?? undefined;
   const synthWarnings = Array.isArray(synthVal?.warnings) ? (synthVal.warnings as string[]) : [];
+  const synthCounts = (synthVal?.status_counts as Record<string, number> | undefined) ?? undefined;
+  const claimsTrace = Array.isArray(synthVal?.claims_trace)
+    ? (synthVal.claims_trace as Array<Record<string, unknown>>)
+    : [];
 
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
@@ -118,6 +122,81 @@ export function ReportDetailPage() {
           message="Synthesis Validation Warnings"
           description={synthWarnings.join(" ")}
         />
+      )}
+
+      {synthVal && (synthCounts || claimsTrace.length > 0) && (
+        <Card size="small" title="Claim-Level Evidence Validation (V2)" dir={reportDir}>
+          {synthCounts && (
+            <Space wrap size={[6, 6]} style={{ marginBottom: claimsTrace.length > 0 ? 12 : 0 }}>
+              <Tag>Total: {synthCounts.total ?? claimsTrace.length}</Tag>
+              <Tag color="green">Supported: {synthCounts.supported ?? 0}</Tag>
+              <Tag color="gold">Partial: {synthCounts.partially_supported ?? 0}</Tag>
+              <Tag color="orange">Unsupported: {synthCounts.unsupported ?? 0}</Tag>
+              <Tag>Unverifiable: {synthCounts.unverifiable ?? 0}</Tag>
+              <Tag color="red">Contradicted: {synthCounts.contradicted ?? 0}</Tag>
+              <Tag color="volcano">Invalid Citation: {synthCounts.citation_invalid ?? 0}</Tag>
+              <Tag color="magenta">Numeric Mismatch: {synthCounts.numeric_mismatch ?? 0}</Tag>
+              <Tag color="purple">Temporal Mismatch: {synthCounts.temporal_mismatch ?? 0}</Tag>
+              <Tag color="geekblue">Insufficient Attribution: {synthCounts.insufficient_attribution ?? 0}</Tag>
+            </Space>
+          )}
+          {claimsTrace.length > 0 ? (
+            <Table
+              size="small"
+              rowKey={(row) => String(row.claim_id ?? row.text ?? Math.random())}
+              pagination={{ pageSize: 10, hideOnSinglePage: true }}
+              dataSource={claimsTrace}
+              columns={[
+                {
+                  title: "Status",
+                  dataIndex: "status",
+                  width: 170,
+                  render: (val: unknown) => <StatusTag status={String(val ?? "unverifiable")} />,
+                },
+                {
+                  title: "Claim",
+                  dataIndex: "text",
+                  render: (val: unknown) => <span dir="auto">{String(val ?? "")}</span>,
+                },
+                {
+                  title: "Evidence IDs",
+                  dataIndex: "supporting_evidence_ids",
+                  width: 160,
+                  render: (val: unknown) => {
+                    const ids = Array.isArray(val) ? (val as string[]) : [];
+                    return ids.length > 0 ? (
+                      <code dir="ltr">{ids.join(", ")}</code>
+                    ) : (
+                      <Text type="secondary">None</Text>
+                    );
+                  },
+                },
+                {
+                  title: "Details",
+                  dataIndex: "explanation",
+                  width: 240,
+                  render: (val: unknown, row: Record<string, unknown>) => {
+                    const urls = Array.isArray(row.associated_source_urls)
+                      ? (row.associated_source_urls as string[])
+                      : [];
+                    return (
+                      <Space direction="vertical" size={2}>
+                        <span>{String(val ?? "")}</span>
+                        {urls.slice(0, 2).map((u) => (
+                          <a key={u} href={u} target="_blank" rel="noreferrer" dir="ltr">
+                            {u}
+                          </a>
+                        ))}
+                      </Space>
+                    );
+                  },
+                },
+              ]}
+            />
+          ) : (
+            <Text type="secondary">No claim-level trace records available for this report.</Text>
+          )}
+        </Card>
       )}
 
       <Card>

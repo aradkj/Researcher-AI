@@ -113,7 +113,7 @@ def test_validate_synthesis_prose_detects_fabricated_url_numbers_and_dates() -> 
     assert "99%" in res["unvalidated_numbers"]
     assert "77%" in res["unvalidated_numbers"]
     assert "2029" in res["unvalidated_dates"]
-    assert len(res["warnings"]) == 3
+    assert len(res["warnings"]) >= 3
 
 
 def test_validate_synthesis_prose_empty_returns_empty_status() -> None:

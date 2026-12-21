@@ -1072,12 +1072,14 @@ def calibrate_confidence(
         ]
         fresh_n = sum(1 for fe in freshness_evals if fe["status"] == "fresh")
         stale_n = sum(1 for fe in freshness_evals if fe["status"] == "stale")
+        future_n = sum(1 for fe in freshness_evals if fe["status"] == "future_date")
         unknown_n = sum(1 for fe in freshness_evals if fe["status"] in {"unknown", "invalid"})
-        if stale_n > 0 and fresh_n == 0:
+        if (stale_n > 0 or future_n > 0) and fresh_n == 0:
             penalties["stale_sources"] = 0.22
             all_stale_for_time_sensitive = True
-        elif stale_n > 0 and fresh_n > 0:
-            penalties["mixed_freshness"] = round(0.12 * (stale_n / (fresh_n + stale_n)), 4)
+        elif (stale_n > 0 or future_n > 0) and fresh_n > 0:
+            bad_n = stale_n + future_n
+            penalties["mixed_freshness"] = round(0.12 * (bad_n / (fresh_n + bad_n)), 4)
         elif unknown_n == len(sources):
             penalties["missing_publication_dates"] = 0.08
 
@@ -1284,9 +1286,29 @@ _URL_IN_PROSE_RE = re.compile(r"https?://[^\s)\]>\"']+")
 
 
 _QUALITATIVE_OVERCLAIM_RE = re.compile(
-    r"(?:\b(?:more\s+reliable|more\s+secure|faster\s+than|significantly\s+improves?|suitable\s+for\s+enterprise|superior\s+to|always\s+better)\b|قابل\s+اعتمادتر|امن[\u200c ]?تر|سریع[\u200c ]?تر\s+از|به[\u200c ]?طور\s+قابل\s+توجهی\s+بهبود|مناسب\s+سازمانی)",
+    r"(?:\b(?:more\s+reliable|less\s+reliable|more\s+secure|faster\s+than|slower\s+than|significantly\s+improves?|improves?\s+significantly|degrades?\s+significantly|suitable\s+for\s+enterprise|superior\s+to|always\s+better|never\s+fails?|guarantees?|guaranteed|completely\s+eliminates?|causes?|proves?)\b|قابل\s+اعتمادتر|امن[\u200c ]?تر|سریع[\u200c ]?تر\s+از|به[\u200c ]?طور\s+قابل\s+توجهی\s+بهبود|مناسب\s+سازمانی|تضمینی|همیشه\s+بهتر|باعث\s+می[\u200c ]?شود)",
     re.IGNORECASE,
 )
+
+_CLAIM_TRACE_STATUSES: tuple[str, ...] = (
+    "supported",
+    "partially_supported",
+    "unsupported",
+    "unverifiable",
+    "contradicted",
+    "citation_invalid",
+    "numeric_mismatch",
+    "temporal_mismatch",
+    "insufficient_attribution",
+)
+_MAX_SYNTHESIS_TRACE_CLAIMS = 40
+
+
+def _empty_status_counts() -> dict[str, int]:
+    counts: dict[str, int] = {"total": 0}
+    for s in _CLAIM_TRACE_STATUSES:
+        counts[s] = 0
+    return counts
 
 
 def validate_synthesis_prose(
@@ -1298,22 +1320,27 @@ def validate_synthesis_prose(
     evidence_items: Sequence[dict[str, Any]],
     findings: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Deterministically validate URLs, unit-aware numbers, bounds, dates, and qualitative claims.
+    """Claim-Level Evidence Attribution V2 (deterministic, evidence-specific).
 
-    Preserves original prose for auditability and emits structured claim-to-evidence trace records.
+    Decomposes executive_summary, synthesis_notes, and key_takeaways into individual
+    traceable statements and validates every claim ONLY against compatible candidate
+    evidence items — NEVER against a global merged numeric/date corpus.
     """
     combined = "\n".join([executive_summary, synthesis_notes, *key_takeaways]).strip()
     if not combined:
         return {
             "status": "empty",
+            "verification_method": "claim_local_deterministic_v2",
             "validated_urls": [],
             "fabricated_urls": [],
             "unvalidated_numbers": [],
             "unit_mismatch_warnings": [],
             "unvalidated_dates": [],
             "qualitative_warnings": [],
+            "status_counts": _empty_status_counts(),
             "claims_trace": [],
             "warnings": [],
+            "truncated_claims_count": 0,
         }
 
     known_urls: set[str] = set()
@@ -1337,99 +1364,218 @@ def validate_synthesis_prose(
         else:
             fabricated_urls.append(u)
 
-    corpus_parts: list[str] = []
-    ev_by_id: dict[str, str] = {}
+    # Index actual evidence records individually (preserving source URL & published_date per item)
+    ev_records: list[dict[str, Any]] = []
     for e in evidence_items:
-        eid = str(e.get("evidence_id") or "")
+        eid = str(e.get("evidence_id") or "").strip()
         etxt = f"{e.get('exact_excerpt') or ''} {e.get('statement') or ''}".strip()
-        if eid and etxt:
-            ev_by_id[eid] = etxt
-        corpus_parts.append(etxt)
-        if e.get("published_date"):
-            corpus_parts.append(str(e["published_date"]))
-    for f in findings:
-        if f.get("verification_status") in {"supported", "partially_supported", "contradicted"}:
-            corpus_parts.append(str(f.get("claim") or ""))
-            corpus_parts.append(str(f.get("evidence_excerpt") or ""))
-    for s in sources:
-        if s.get("published_date"):
-            corpus_parts.append(str(s["published_date"]))
-    corpus = normalize_digits(" ".join(corpus_parts))
+        if not eid or not etxt:
+            continue
+        url_keys: set[str] = set()
+        raw_src_u = str(e.get("source_url") or e.get("canonical_url") or "").strip()
+        for uk in ("source_url", "canonical_url", "final_url"):
+            uv = str(e.get(uk) or "").strip()
+            if uv:
+                url_keys.add(uv.rstrip(".,;:"))
+                with contextlib.suppress(Exception):
+                    url_keys.add(canonicalize_url(uv))
+        pub_d = str(e.get("published_date") or "").strip()
+        full_text = f"{etxt} {pub_d}".strip()
+        ev_records.append(
+            {
+                "evidence_id": eid,
+                "source_url": raw_src_u,
+                "url_keys": url_keys,
+                "text": etxt,
+                "full_text": full_text,
+                "tokens": content_tokens(etxt),
+                "nums": set(extract_numbers_and_units(full_text)),
+                "dates": set(extract_dates_and_years(full_text)),
+                "excerpt_verified": bool(e.get("excerpt_verified", True)),
+            }
+        )
 
-    corpus_pairs = set(extract_numbers_and_units(corpus))
-    corpus_vals_by_val: dict[str, set[str]] = {}
-    for v, u in corpus_pairs:
-        corpus_vals_by_val.setdefault(v, set()).add(u)
-    corpus_dates = set(extract_dates_and_years(corpus))
+    # Build individual sentences without dropping ordinary factual or qualitative prose
+    raw_sentences = [
+        s.strip()
+        for s in re.split(r"(?<=[.!?؟])\s+|\n+", combined)
+        if len(s.strip()) >= 8 and not s.strip().startswith("#")
+    ]
+    truncated_claims_count = max(0, len(raw_sentences) - _MAX_SYNTHESIS_TRACE_CLAIMS)
+    sentences = raw_sentences[:_MAX_SYNTHESIS_TRACE_CLAIMS]
 
-    prose_dates = extract_dates_and_years(combined)
-    unvalidated_dates = [d for d in prose_dates if d not in corpus_dates]
-
-    prose_nums = extract_numbers_and_units(combined)
+    status_counts = _empty_status_counts()
+    claims_trace: list[dict[str, Any]] = []
     unvalidated_numbers: list[str] = []
     unit_mismatch_warnings: list[str] = []
-    seen_num_lbl: set[str] = set()
-    for val, unit in prose_nums:
-        if val in corpus_dates or val in unvalidated_dates:
-            continue
-        if not unit and len(val) == 1:
-            continue
-        if (val, unit) in corpus_pairs:
-            continue
-        lbl = f"{val}{unit}"
-        if val in corpus_vals_by_val and unit:
-            ev_units = sorted(u or "(unitless)" for u in corpus_vals_by_val[val])
-            msg = f"Unit mismatch for '{val}': prose uses '{unit}' while evidence uses {ev_units}."
-            if msg not in unit_mismatch_warnings:
-                unit_mismatch_warnings.append(msg)
-        if lbl not in seen_num_lbl:
-            seen_num_lbl.add(lbl)
-            unvalidated_numbers.append(lbl)
-
-    # Check qualitative overclaims and build bounded sentence-level claim trace records
+    unvalidated_dates: list[str] = []
     qualitative_warnings: list[str] = []
-    claims_trace: list[dict[str, Any]] = []
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?؟])\s+|\n+", combined) if len(s.strip()) >= 12]
-    for idx, sent in enumerate(sentences[:25], start=1):
-        sent_urls = [u.rstrip(".,;:") for u in _URL_IN_PROSE_RE.findall(sent)]
-        sent_bad_urls = [u for u in sent_urls if u in fabricated_urls]
-        sent_nums = [(v, u) for v, u in extract_numbers_and_units(sent) if (u or len(v) > 1) and v not in corpus_dates]
-        sent_bad_nums = [f"{v}{u}" for v, u in sent_nums if (v, u) not in corpus_pairs]
-        sent_bad_dates = [d for d in extract_dates_and_years(sent) if d not in corpus_dates]
-        has_bound_issue = any(has_numeric_bound_conflict(sent, et) for et in ev_by_id.values()) if sent_nums else False
-        is_qual_overclaim = bool(_QUALITATIVE_OVERCLAIM_RE.search(sent))
-        matched_ev_ids: list[str] = []
-        s_toks = content_tokens(sent)
-        if s_toks:
-            for eid, etxt in ev_by_id.items():
-                e_toks = content_tokens(etxt)
-                if e_toks and (len(s_toks & e_toks) / max(1, len(s_toks))) >= 0.45:
-                    matched_ev_ids.append(eid)
+    seen_num_lbl: set[str] = set()
+    seen_date_lbl: set[str] = set()
 
+    for idx, sent in enumerate(sentences, start=1):
+        sent_urls = [u.rstrip(".,;:") for u in _URL_IN_PROSE_RE.findall(sent)]
+        sent_url_keys: set[str] = set()
+        for su in sent_urls:
+            sent_url_keys.add(su)
+            with contextlib.suppress(Exception):
+                sent_url_keys.add(canonicalize_url(su))
+        sent_bad_urls = [u for u in sent_urls if u in fabricated_urls]
+        sent_no_urls = _URL_IN_PROSE_RE.sub(" ", sent)
+        sent_toks = content_tokens(sent_no_urls)
+        sent_dates = extract_dates_and_years(sent_no_urls)
+        sent_nums = [
+            (v, u)
+            for v, u in extract_numbers_and_units(sent_no_urls)
+            if (u or len(v) > 1) and v not in sent_dates
+        ]
+        is_qual_overclaim = bool(_QUALITATIVE_OVERCLAIM_RE.search(sent_no_urls))
+
+        # Select candidate evidence records strictly by explicit citation OR topic/scope match
+        if sent_url_keys and not sent_bad_urls:
+            candidates = [rec for rec in ev_records if rec["url_keys"] & sent_url_keys]
+            explicit_citation = True
+        else:
+            candidates = [
+                rec
+                for rec in ev_records
+                if sent_toks
+                and rec["tokens"]
+                and (len(sent_toks & rec["tokens"]) / max(1, len(sent_toks))) >= 0.35
+                and classify_claim_pair_conflict(sent, rec["text"]) != "scope_different"
+            ]
+            explicit_citation = False
+
+        considered_ids = [r["evidence_id"] for r in candidates[:5]]
+        supporting_ids: list[str] = []
+        contradicting_ids: list[str] = []
+        associated_urls: list[str] = []
+        claim_num_mismatches: list[str] = []
+        claim_temp_mismatches: list[str] = []
+        has_topic_overlap = False
+        all_candidates_unverified_quote = bool(candidates) and not any(r["excerpt_verified"] for r in candidates)
+
+        for rec in candidates:
+            overlap = (
+                len(sent_toks & rec["tokens"]) / max(1, len(sent_toks))
+                if sent_toks and rec["tokens"]
+                else 0.0
+            )
+            if overlap >= 0.35:
+                has_topic_overlap = True
+            pair_status = classify_claim_pair_conflict(sent_no_urls, rec["text"])
+            if pair_status == "scope_different":
+                continue
+
+            num_ok, temp_ok, mm = check_numeric_and_temporal_consistency(sent_no_urls, rec["full_text"])
+            if not num_ok:
+                for m in mm:
+                    if m not in claim_num_mismatches:
+                        claim_num_mismatches.append(m)
+            if not temp_ok:
+                for m in mm:
+                    if ("Date" in m or "Year" in m or "Version" in m) and m not in claim_temp_mismatches:
+                        claim_temp_mismatches.append(m)
+
+            if pair_status == "contradiction":
+                contradicting_ids.append(rec["evidence_id"])
+                if rec["source_url"] and rec["source_url"] not in associated_urls:
+                    associated_urls.append(rec["source_url"])
+                continue
+
+            if (
+                overlap >= 0.45
+                and num_ok
+                and temp_ok
+                and rec["excerpt_verified"]
+                and not (is_qual_overclaim and overlap < 0.70)
+            ):
+                supporting_ids.append(rec["evidence_id"])
+                if rec["source_url"] and rec["source_url"] not in associated_urls:
+                    associated_urls.append(rec["source_url"])
+
+        # Track claim-local numeric/unit/date warnings (never global corpus suppression!)
+        if sent_nums and not supporting_ids:
+            for val, unit in sent_nums:
+                lbl = f"{val}{unit}"
+                if lbl not in seen_num_lbl:
+                    seen_num_lbl.add(lbl)
+                    unvalidated_numbers.append(lbl)
+            for m in claim_num_mismatches:
+                if ("Unit mismatch" in m or "Numeric/unit mismatch" in m) and m not in unit_mismatch_warnings:
+                    unit_mismatch_warnings.append(m)
+        if sent_dates and not supporting_ids:
+            for d in sent_dates:
+                if d not in seen_date_lbl:
+                    seen_date_lbl.add(d)
+                    unvalidated_dates.append(d)
+
+        # Conservative status assignment
         if sent_bad_urls:
             c_status = "citation_invalid"
-        elif sent_bad_nums or has_bound_issue:
+            explanation = f"Cited URL(s) not present in collected sources: {', '.join(sent_bad_urls[:2])}."
+        elif contradicting_ids:
+            c_status = "contradicted"
+            explanation = f"Contradicted by compatible evidence record(s): {', '.join(contradicting_ids[:3])}."
+        elif supporting_ids:
+            c_status = "partially_supported" if (claim_num_mismatches or claim_temp_mismatches) else "supported"
+            explanation = (
+                f"Matched {len(supporting_ids)} verified evidence record(s) directly."
+                if c_status == "supported"
+                else "Partially matched; some candidate evidence carried numeric/temporal differences."
+            )
+        elif claim_num_mismatches or (sent_nums and candidates):
             c_status = "numeric_mismatch"
-        elif sent_bad_dates:
+            explanation = (
+                claim_num_mismatches[0]
+                if claim_num_mismatches
+                else "Numeric value(s) in claim could not be matched to compatible evidence."
+            )
+        elif claim_temp_mismatches or (sent_dates and candidates):
             c_status = "temporal_mismatch"
-        elif is_qual_overclaim and not matched_ev_ids:
+            explanation = (
+                claim_temp_mismatches[0]
+                if claim_temp_mismatches
+                else "Date/year reference could not be matched to compatible evidence."
+            )
+        elif explicit_citation and (not candidates or not has_topic_overlap):
+            c_status = "insufficient_attribution"
+            explanation = "Cited source exists, but its extracted evidence does not substantively support this claim."
+        elif is_qual_overclaim:
             c_status = "unverifiable"
-            qualitative_warnings.append(f"Qualitative claim lacks direct evidence: {sent[:120]}")
-        elif matched_ev_ids:
-            c_status = "traceable"
+            qualitative_warnings.append(f"Qualitative/causal claim lacks direct support: {sent[:120]}")
+            explanation = "Qualitative, causal, or comparative assertion cannot be verified deterministically."
+        elif all_candidates_unverified_quote and has_topic_overlap:
+            c_status = "partially_supported"
+            explanation = "Topic matches candidate evidence, but source excerpt was not verbatim-verified."
+        elif sent_nums and not candidates:
+            c_status = "numeric_mismatch"
+            explanation = "Claim states numeric value(s) with no compatible supporting evidence record."
+        elif sent_dates and not candidates:
+            c_status = "temporal_mismatch"
+            explanation = "Claim states date/year reference with no compatible supporting evidence record."
         else:
             c_status = "unsupported"
+            explanation = "No compatible verified evidence record matched this statement."
 
-        if sent_urls or sent_nums or sent_bad_dates or is_qual_overclaim:
-            claims_trace.append(
-                {
-                    "claim_id": _stable_id("pcl", str(idx), sent[:64]),
-                    "text": sent[:260],
-                    "status": c_status,
-                    "supporting_evidence_ids": matched_ev_ids[:5],
-                    "cited_urls": sent_urls[:5],
-                }
-            )
+        status_counts["total"] += 1
+        status_counts[c_status] = status_counts.get(c_status, 0) + 1
+        claims_trace.append(
+            {
+                "claim_id": _stable_id("pcl", str(idx), sent[:64]),
+                "text": sent[:280],
+                "status": c_status,
+                "supporting_evidence_ids": supporting_ids[:5],
+                "contradicting_evidence_ids": contradicting_ids[:5],
+                "considered_evidence_ids": considered_ids,
+                "cited_urls": sent_urls[:5],
+                "associated_source_urls": associated_urls[:5],
+                "numeric_mismatches": claim_num_mismatches[:5],
+                "temporal_mismatches": claim_temp_mismatches[:5],
+                "verification_method": "claim_local_deterministic_v2",
+                "explanation": explanation,
+            }
+        )
 
     warnings: list[str] = []
     if fabricated_urls:
@@ -1438,26 +1584,37 @@ def validate_synthesis_prose(
         warnings.append(f"Synthesis had {len(unit_mismatch_warnings)} numeric unit mismatch(es).")
     if unvalidated_numbers:
         warnings.append(
-            f"Synthesis introduced {len(unvalidated_numbers)} numeric value(s) not found in verified evidence."
+            f"Synthesis introduced {len(unvalidated_numbers)} numeric value(s) not matched to compatible evidence."
         )
     if unvalidated_dates:
         warnings.append(
-            f"Synthesis cited {len(unvalidated_dates)} date/year reference(s) not found in evidence metadata."
+            f"Synthesis cited {len(unvalidated_dates)} date/year reference(s) not matched to compatible evidence."
         )
     if qualitative_warnings:
         warnings.append(
-            f"Synthesis contained {len(qualitative_warnings)} unverified qualitative statement(s)."
+            f"Synthesis contained {len(qualitative_warnings)} unverified qualitative/causal statement(s)."
+        )
+    if status_counts["insufficient_attribution"] > 0:
+        warnings.append(
+            f"{status_counts['insufficient_attribution']} claim(s) cited a valid URL without sufficient claim-level attribution."
+        )
+    if truncated_claims_count > 0:
+        warnings.append(
+            f"{truncated_claims_count} synthesis sentence(s) exceeded trace limit ({_MAX_SYNTHESIS_TRACE_CLAIMS})."
         )
 
     status = "warnings" if warnings else "ok"
     return {
         "status": status,
+        "verification_method": "claim_local_deterministic_v2",
         "validated_urls": validated_urls,
         "fabricated_urls": fabricated_urls,
         "unvalidated_numbers": unvalidated_numbers[:15],
         "unit_mismatch_warnings": unit_mismatch_warnings[:10],
         "unvalidated_dates": unvalidated_dates[:15],
         "qualitative_warnings": qualitative_warnings[:10],
+        "status_counts": status_counts,
         "claims_trace": claims_trace,
         "warnings": warnings,
+        "truncated_claims_count": truncated_claims_count,
     }

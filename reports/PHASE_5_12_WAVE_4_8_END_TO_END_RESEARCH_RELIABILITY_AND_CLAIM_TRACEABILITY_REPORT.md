@@ -108,3 +108,14 @@ Because PostgreSQL 16 was not running locally (`TCP 5432: False`) and live exter
 - Deterministic validation is lexical/rule-based, not neural semantic entailment.
 
 **Final Verdict:** **`PASS WITH LIMITATIONS`**
+
+---
+
+## 8. Post-Push Addendum (Wave 4.9)
+
+> [!NOTE]
+> Sections 1–7 above preserve the **original pre-push Wave 4.8 local execution report**. Those historical results have not been rewritten.
+
+- **Subsequent Publication:** After Wave 4.8 review, the exact changes were committed and pushed to `origin/main`.
+- **Published Wave 4.8 Commit SHA:** `13e13add7746de2611628903f41542b2bfb3aaf5`
+- **Follow-up Remediation:** Wave 4.9 (`PHASE_5_13`) builds directly on `13e13add7746de2611628903f41542b2bfb3aaf5` to replace global-corpus numeric checks with Claim-Level Evidence Attribution V2, add frontend claim-trace inspection, and introduce Benchmark V3.

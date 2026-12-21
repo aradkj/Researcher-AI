@@ -298,3 +298,128 @@ describe("MonitoringPage", () => {
     });
   });
 });
+
+describe("ReportDetailPage (Wave 4.9)", () => {
+  it("renders claim-level validation summary and RTL for Persian reports", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "rep-fa-1",
+          task_id: "task-1",
+          title: "گزارش تست فارسی",
+          confidence_level: "medium",
+          confidence_score: 0.65,
+          sources_count: 1,
+          findings_count: 1,
+          generated_at: "2026-12-21T12:00:00Z",
+          markdown_content: "خلاصه گزارش",
+          markdown_path: null,
+          html_path: null,
+          json_path: null,
+          report_json: {
+            question_language: "fa",
+            stop_reason: "max_iterations_reached",
+            research_outcome: "partial",
+            freshness_summary: {
+              temporal_intent: "current",
+              fresh_count: 0,
+              stale_count: 1,
+              unknown_count: 0,
+            },
+            synthesis_validation: {
+              status: "warnings",
+              warnings: ["Synthesis cited 1 URL(s) not present in collected sources."],
+              status_counts: {
+                total: 2,
+                supported: 1,
+                partially_supported: 0,
+                unsupported: 0,
+                unverifiable: 0,
+                contradicted: 0,
+                citation_invalid: 1,
+                numeric_mismatch: 0,
+                temporal_mismatch: 0,
+                insufficient_attribution: 0,
+              },
+              claims_trace: [
+                {
+                  claim_id: "pcl-1",
+                  text: "ادعای پشتیبانی‌شده",
+                  status: "supported",
+                  supporting_evidence_ids: ["ev-1"],
+                  associated_source_urls: ["https://postgresql.org/docs/16/wal.html"],
+                  explanation: "Matched 1 verified evidence record(s) directly.",
+                },
+                {
+                  claim_id: "pcl-2",
+                  text: "https://fake.example/bad",
+                  status: "citation_invalid",
+                  supporting_evidence_ids: [],
+                  associated_source_urls: [],
+                  explanation: "Cited URL not present in collected sources.",
+                },
+              ],
+            },
+          },
+        }),
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/reports/rep-fa-1"]}>
+        <Routes>
+          <Route path="/reports/:id" element={<ReportDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Claim-Level Evidence Validation (V2)")).toBeInTheDocument();
+      expect(screen.getByText("Supported: 1")).toBeInTheDocument();
+      expect(screen.getByText("Invalid Citation: 1")).toBeInTheDocument();
+      expect(screen.getByText("ev-1")).toBeInTheDocument();
+      expect(screen.getByText("Synthesis Validation Warnings")).toBeInTheDocument();
+    });
+  });
+
+  it("renders legacy reports without synthesis_validation gracefully", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "rep-leg-1",
+          task_id: "task-leg",
+          title: "Legacy Report",
+          confidence_level: "low",
+          confidence_score: 0.4,
+          sources_count: 1,
+          findings_count: 0,
+          generated_at: "2026-12-18T12:00:00Z",
+          markdown_content: "Legacy body",
+          markdown_path: null,
+          html_path: null,
+          json_path: null,
+          report_json: {},
+        }),
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/reports/rep-leg-1"]}>
+        <Routes>
+          <Route path="/reports/:id" element={<ReportDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Legacy Report")).toBeInTheDocument();
+      expect(screen.queryByText("Claim-Level Evidence Validation (V2)")).not.toBeInTheDocument();
+    });
+  });
+});

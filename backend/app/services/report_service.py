@@ -361,15 +361,27 @@ def build_structured_report(
         )
     synth_val = dict(synthesis_validation or {})
     synth_warnings = list(synth_val.get("warnings") or [])
-    if synth_warnings:
-        md_lines.extend(
-            [
-                "### Synthesis Citation & Numeric Validation Notes",
-                "",
-                *[f"- {w}" for w in synth_warnings],
-                "",
-            ]
-        )
+    synth_counts = synth_val.get("status_counts") if isinstance(synth_val.get("status_counts"), dict) else {}
+    if synth_warnings or (isinstance(synth_counts, dict) and int(synth_counts.get("total", 0)) > 0):
+        md_lines.append("### Synthesis Claim-Level Validation (V2)")
+        md_lines.append("")
+        if isinstance(synth_counts, dict) and int(synth_counts.get("total", 0)) > 0:
+            md_lines.append(
+                f"- Method: `{synth_val.get('verification_method', 'claim_local_deterministic_v2')}` | "
+                f"total: `{synth_counts.get('total', 0)}`, "
+                f"supported: `{synth_counts.get('supported', 0)}`, "
+                f"partial: `{synth_counts.get('partially_supported', 0)}`, "
+                f"unsupported: `{synth_counts.get('unsupported', 0)}`, "
+                f"unverifiable: `{synth_counts.get('unverifiable', 0)}`, "
+                f"contradicted: `{synth_counts.get('contradicted', 0)}`, "
+                f"citation_invalid: `{synth_counts.get('citation_invalid', 0)}`, "
+                f"numeric_mismatch: `{synth_counts.get('numeric_mismatch', 0)}`, "
+                f"temporal_mismatch: `{synth_counts.get('temporal_mismatch', 0)}`, "
+                f"insufficient_attribution: `{synth_counts.get('insufficient_attribution', 0)}`"
+            )
+        for w in synth_warnings:
+            md_lines.append(f"- {w}")
+        md_lines.append("")
     if ext_failures or truncated_sources_count > 0 or has_omissions:
         md_lines.append("### Extraction Completeness Notes")
         md_lines.append("")
