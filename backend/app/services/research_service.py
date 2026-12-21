@@ -893,6 +893,7 @@ async def _execute_research_task(
                         "ollama_ctx": int(effective["ollama_num_ctx"]),
                         "search_timeout": int(effective["search_timeout_seconds"]),
                         "search_max_results": int(effective["search_max_results_per_query"]),
+                        "search_fallback_on_empty": bool(effective.get("search_fallback_on_empty", False)),
                         "task_timeout": int(effective["task_execution_timeout_seconds"]),
                     }
 
@@ -931,6 +932,7 @@ async def _execute_research_task(
                     tavily_api_key=settings.tavily_api_key,
                     brave_api_key=settings.brave_api_key,
                     timeout_seconds=int(claimed["search_timeout"]),
+                    fallback_on_empty=bool(claimed.get("search_fallback_on_empty", False)),
                 )
 
                 async def on_stage_event(

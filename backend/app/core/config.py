@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     search_provider: Literal["duckduckgo", "tavily", "brave", "none"] = "duckduckgo"
     search_timeout_seconds: int = Field(default=20, ge=3, le=120)
     search_max_results_per_query: int = Field(default=6, ge=1, le=20)
+    search_fallback_on_empty: bool = False
     tavily_api_key: str = ""
     brave_api_key: str = ""
 

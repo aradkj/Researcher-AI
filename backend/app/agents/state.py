@@ -18,6 +18,9 @@ class CollectedSource(TypedDict, total=False):
     query_used: str
     query_language: str
     query_origin: str
+    matched_queries: list[str]
+    matched_providers: list[str]
+    query_attributions: list[dict[str, Any]]
     snippet: str
     extracted_content: str
     evidence_summary: str

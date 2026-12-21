@@ -71,16 +71,18 @@ def make_search_node(deps: ResearchGraphDeps):
                 "events": [*state.get("events", []), ev],
             }
 
+        configured_provider = deps.search_provider.name
         new_count = 0
         duplicate_hits_skipped = 0
-        seen_raw_urls: set[str] = set()
+        batch_actual_providers: set[str] = set()
+        raw_by_canon: dict[str, dict[str, Any]] = {}
         for existing_r in raw_results:
             u = str(existing_r.get("canonical_url") or existing_r.get("url") or "").strip()
             if u:
-                try:
-                    seen_raw_urls.add(canonicalize_url(u))
-                except Exception:
-                    seen_raw_urls.add(u)
+                with contextlib.suppress(Exception):
+                    u = canonicalize_url(u)
+                if u not in raw_by_canon:
+                    raw_by_canon[u] = existing_r
         for query in batch:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
@@ -104,66 +106,133 @@ def make_search_node(deps: ResearchGraphDeps):
             )
             q_subq = str(q_meta.get("subquestion") or "")
             outcome = "empty"
+            actual_provider = ""
+            provider_attempts: list[dict[str, str]] = []
             try:
                 hits = await deps.search_provider.search(query, max_results=deps.search_max_results)
-                outcome = "ok" if hits else "empty"
+                raw_attempts = getattr(deps.search_provider, "last_attempts", None)
+                if isinstance(raw_attempts, list):
+                    provider_attempts = [
+                        {"provider": str(a.get("provider", "")), "outcome": str(a.get("outcome", ""))}
+                        for a in raw_attempts
+                        if isinstance(a, dict)
+                    ]
+                last_used = str(getattr(deps.search_provider, "last_provider_used", "") or "")
+                if hits:
+                    outcome = "ok"
+                    actual_provider = last_used or str(hits[0].provider or "") or configured_provider
+                    batch_actual_providers.add(actual_provider)
+                else:
+                    outcome = "empty"
+                    actual_provider = last_used
                 for hit in hits:
+                    hit_provider = str(hit.provider or actual_provider or configured_provider)
+                    batch_actual_providers.add(hit_provider)
                     canon_u = hit.canonical_url or hit.url
                     with contextlib.suppress(Exception):
                         canon_u = canonicalize_url(canon_u)
-                    if canon_u and canon_u in seen_raw_urls:
+                    attribution = {
+                        "query": query,
+                        "language": q_lang,
+                        "origin": q_origin,
+                        "provider": hit_provider,
+                    }
+                    if canon_u and canon_u in raw_by_canon:
                         duplicate_hits_skipped += 1
-                        continue
-                    if canon_u:
-                        seen_raw_urls.add(canon_u)
-                    raw_results.append(
-                        {
-                            "title": hit.title,
-                            "url": hit.url,
-                            "canonical_url": canon_u,
-                            "domain": hit.domain,
-                            "registrable_domain": extract_registrable_domain(hit.url),
-                            "provider": hit.provider,
-                            "query_used": query,
-                            "query_language": q_lang,
-                            "query_origin": q_origin,
-                            "snippet": hit.snippet,
+                        existing_rec = raw_by_canon[canon_u]
+                        mq = list(existing_rec.get("matched_queries") or [])
+                        if existing_rec.get("query_used") and not mq:
+                            mq.append(str(existing_rec["query_used"]))
+                        if query.lower() not in {x.lower() for x in mq}:
+                            mq.append(query)
+                        existing_rec["matched_queries"] = mq
+
+                        mp = list(existing_rec.get("matched_providers") or [])
+                        if existing_rec.get("provider") and not mp:
+                            mp.append(str(existing_rec["provider"]))
+                        if hit_provider.lower() not in {x.lower() for x in mp}:
+                            mp.append(hit_provider)
+                        existing_rec["matched_providers"] = mp
+
+                        qa = list(existing_rec.get("query_attributions") or [])
+                        seen_qa = {
+                            (str(a.get("query", "")).lower(), str(a.get("provider", "")).lower())
+                            for a in qa
+                            if isinstance(a, dict)
                         }
-                    )
+                        if (query.lower(), hit_provider.lower()) not in seen_qa:
+                            qa.append(attribution)
+                        existing_rec["query_attributions"] = qa
+                        continue
+                    record = {
+                        "title": hit.title,
+                        "url": hit.url,
+                        "canonical_url": canon_u,
+                        "domain": hit.domain,
+                        "registrable_domain": extract_registrable_domain(hit.url),
+                        "provider": hit_provider,
+                        "query_used": query,
+                        "query_language": q_lang,
+                        "query_origin": q_origin,
+                        "matched_queries": [query],
+                        "matched_providers": [hit_provider],
+                        "query_attributions": [attribution],
+                        "snippet": hit.snippet,
+                    }
+                    raw_results.append(record)
+                    if canon_u:
+                        raw_by_canon[canon_u] = record
                     new_count += 1
             except Exception as exc:
                 outcome = "error"
                 errors.append(f"Query '{query}' failed: {exc}")
+                raw_attempts = getattr(deps.search_provider, "last_attempts", None)
+                if isinstance(raw_attempts, list):
+                    provider_attempts = [
+                        {"provider": str(a.get("provider", "")), "outcome": str(a.get("outcome", ""))}
+                        for a in raw_attempts
+                        if isinstance(a, dict)
+                    ]
             executed.append(query)
             if q_key not in executed_meta_keys:
                 executed_meta_keys.add(q_key)
-                executed_meta.append(
-                    {
-                        "query": query,
-                        "language": q_lang,
-                        "origin": q_origin,
-                        "subquestion": q_subq,
-                        "provider": deps.search_provider.name,
-                        "outcome": outcome,
-                    }
-                )
+                meta_provider = actual_provider if outcome == "ok" else configured_provider
+                meta_entry: dict[str, Any] = {
+                    "query": query,
+                    "language": q_lang,
+                    "origin": q_origin,
+                    "subquestion": q_subq,
+                    "provider": meta_provider,
+                    "configured_provider": configured_provider,
+                    "actual_provider": actual_provider,
+                    "outcome": outcome,
+                }
+                if provider_attempts:
+                    meta_entry["provider_attempts"] = provider_attempts
+                executed_meta.append(meta_entry)
             searches_done += 1
 
         unique_reg_domains = {
             str(r.get("registrable_domain") or "") for r in raw_results if r.get("registrable_domain")
         }
         empty_queries_count = sum(1 for m in executed_meta if m.get("outcome") == "empty")
+        actual_providers_sorted = sorted(batch_actual_providers)
+        provider_label = (
+            ", ".join(actual_providers_sorted) if actual_providers_sorted else configured_provider
+        )
         ev = await notify(
             deps,
             "search",
             "info" if new_count > 0 else "warning",
-            f"Iteration {iteration}: executed {len(batch)} searches via {deps.search_provider.name}, found {new_count} candidate results.",
+            f"Iteration {iteration}: executed {len(batch)} searches via {provider_label}, found {new_count} candidate results.",
             40,
             {
                 "queries": batch,
+                "configured_provider": configured_provider,
+                "actual_providers": actual_providers_sorted,
                 "new_results": new_count,
                 "duplicate_hits_skipped": duplicate_hits_skipped,
-                "unique_canonical_urls": len(seen_raw_urls),
+                "unique_canonical_urls": len(raw_by_canon),
                 "unique_registrable_domains": len(unique_reg_domains),
                 "empty_queries_count": empty_queries_count,
                 "errors_count": len(errors),

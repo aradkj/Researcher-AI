@@ -293,13 +293,45 @@ def _has_persian_or_arabic_script(text: str) -> bool:
     return any("\u0600" <= ch <= "\u06ff" for ch in text)
 
 
+def _is_technical_or_numeric_token(token: str) -> bool:
+    """Return True for acronyms, product names, Latin identifiers, and ASCII/Persian digits."""
+    return any(
+        ("A" <= ch <= "Z")
+        or ("a" <= ch <= "z")
+        or ("0" <= ch <= "9")
+        or ("\u06f0" <= ch <= "\u06f9")
+        for ch in token
+    )
+
+
+def _select_prioritized_tokens(words: list[str], cap: int) -> list[str]:
+    """Keep technical/version/numeric tokens over trailing filler while preserving original order."""
+    if len(words) <= cap:
+        return words
+    selected_indices: set[int] = set()
+    # Pass 1: prioritize technical acronyms, product names, identifiers, and numbers/versions
+    for idx, word in enumerate(words):
+        if _is_technical_or_numeric_token(word):
+            selected_indices.add(idx)
+            if len(selected_indices) >= cap:
+                break
+    # Pass 2: fill remaining slots with substantive non-stopword Persian tokens
+    if len(selected_indices) < cap:
+        for idx in range(len(words)):
+            if idx not in selected_indices:
+                selected_indices.add(idx)
+                if len(selected_indices) >= cap:
+                    break
+    return [words[i] for i in sorted(selected_indices)]
+
+
 def _simplify_query(query: str, max_words: int = 6) -> str:
     """Shorten verbose queries into search-friendly keywords without damaging meaning.
 
     - For Persian/Arabic-script queries: normalizes Arabic yeh/kaf, strips Persian/Latin
       punctuation, removes ONLY Persian filler/interrogative stopwords (NEVER English
-      stopwords on Persian words), and preserves all English acronyms, product names,
-      and version numbers intact.
+      stopwords on Persian words), and prioritizes English acronyms, product names,
+      version numbers, and Persian/ASCII digits over trailing generic words.
     - For Latin queries: removes English filler stopwords and caps to `max_words`.
     - For other non-Latin scripts: strips punctuation without destructive word stripping.
     """
@@ -332,8 +364,8 @@ def _simplify_query(query: str, max_words: int = 6) -> str:
         ]
         if not words:
             words = cleaned.split()
-        # Preserve acronyms, product names, and version numbers even if sentence is long
-        return " ".join(words[: max(max_words, 6)])
+        # Preserve technical/version/numeric tokens over trailing filler words
+        return " ".join(_select_prioritized_tokens(words, max(max_words, 6)))
 
     if any(ord(ch) > 0x024f for ch in cleaned):
         return cleaned
@@ -497,6 +529,7 @@ class FallbackSearchProvider(SearchProvider):
     max_provider_attempts: int = 3
     last_errors: list[str] = field(default_factory=list)
     last_attempts: list[dict[str, str]] = field(default_factory=list)
+    last_provider_used: str = ""
 
     def __post_init__(self) -> None:
         if self.providers:
@@ -508,6 +541,7 @@ class FallbackSearchProvider(SearchProvider):
     async def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
         self.last_errors = []
         self.last_attempts = []
+        self.last_provider_used = ""
         auth_errors: list[str] = []
         transient_errors: list[str] = []
         attempts = 0
@@ -523,6 +557,7 @@ class FallbackSearchProvider(SearchProvider):
             try:
                 results = await provider.search(query, max_results=max_results)
                 if results:
+                    self.last_provider_used = provider.name
                     self.last_attempts.append({"provider": provider.name, "outcome": "ok"})
                     return results
                 saw_empty_success = True

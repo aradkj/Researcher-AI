@@ -343,6 +343,7 @@ class SettingsOut(BaseModel):
     search_provider: str
     search_timeout_seconds: int
     search_max_results_per_query: int
+    search_fallback_on_empty: bool = False
     tavily_configured: bool
     brave_configured: bool
     default_research_depth: str
@@ -367,6 +368,7 @@ class SettingsUpdateRequest(BaseModel):
     search_provider: Literal["duckduckgo", "tavily", "brave", "none"] | None = None
     search_timeout_seconds: int | None = Field(default=None, ge=3, le=120)
     search_max_results_per_query: int | None = Field(default=None, ge=1, le=20)
+    search_fallback_on_empty: bool | None = None
     default_research_depth: Literal["quick", "standard", "deep"] | None = None
     max_research_iterations: int | None = Field(default=None, ge=1, le=5)
     max_subquestions: int | None = Field(default=None, ge=1, le=10)
