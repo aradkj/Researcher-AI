@@ -70,6 +70,8 @@ class OllamaHealthResult:
     error_code: str | None = None
     message: str = ""
     version: str | None = None
+    http_status: int | None = None
+    retryable: bool = False
 
 
 @dataclass(slots=True)
@@ -81,6 +83,8 @@ class OllamaRunningModelsResult:
     error_code: str | None = None
     message: str = ""
     malformed_entries_count: int = 0
+    http_status: int | None = None
+    retryable: bool = False
 
 
 @dataclass(slots=True)
@@ -94,6 +98,8 @@ class OllamaInstalledModelsResult:
     malformed_entries_count: int = 0
     inventory_complete: bool = False
     trustworthy_for_persistence: bool = False
+    http_status: int | None = None
+    retryable: bool = False
 
 
 @dataclass(slots=True)
@@ -224,6 +230,8 @@ class OllamaClient:
                     status=code,
                     error_code=code,
                     message=f"Ollama health check failed with HTTP {resp.status_code}.",
+                    http_status=resp.status_code,
+                    retryable=(resp.status_code == 429 or resp.status_code >= 500),
                 )
             try:
                 data = resp.json()
@@ -293,6 +301,8 @@ class OllamaClient:
                     models=[],
                     error_code=code,
                     message=f"Failed to list Ollama models (HTTP {resp.status_code}).",
+                    http_status=resp.status_code,
+                    retryable=(resp.status_code == 429 or resp.status_code >= 500),
                 )
             try:
                 payload = resp.json()
@@ -368,6 +378,8 @@ class OllamaClient:
                 models=[],
                 error_code=typed.error_code,
                 message=typed.message,
+                http_status=typed.http_status,
+                retryable=typed.retryable,
             )
         finally:
             if owns:
@@ -446,6 +458,8 @@ class OllamaClient:
                     models=[],
                     error_code=code,
                     message=f"Ollama `/api/ps` failed with HTTP {resp.status_code}.",
+                    http_status=resp.status_code,
+                    retryable=(resp.status_code == 429 or resp.status_code >= 500),
                 )
             try:
                 data = resp.json()
@@ -520,6 +534,8 @@ class OllamaClient:
                 models=[],
                 error_code=typed.error_code,
                 message=typed.message,
+                http_status=typed.http_status,
+                retryable=typed.retryable,
             )
         except Exception:
             return OllamaRunningModelsResult(
@@ -543,10 +559,13 @@ class OllamaClient:
                 raise OllamaConnectionError(res.message)
             if res.status == "invalid_response":
                 raise OllamaInvalidResponseError(res.message)
-            if res.error_code == "http_server_error":
-                raise OllamaHTTPError(res.message, http_status=500, error_code="http_server_error")
-            if res.error_code == "http_client_error":
-                raise OllamaHTTPError(res.message, http_status=400, error_code="http_client_error")
+            if res.error_code in {"http_server_error", "http_client_error"}:
+                raise OllamaHTTPError(
+                    res.message,
+                    http_status=res.http_status,
+                    error_code=res.error_code,
+                    retryable=res.retryable,
+                )
             if res.error_code == "partial_malformed_response":
                 raise OllamaInvalidResponseError(res.message)
             if res.error_code == "protocol_error":
