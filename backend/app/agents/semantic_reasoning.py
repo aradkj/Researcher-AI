@@ -669,6 +669,133 @@ def build_contradiction_groups(findings: Sequence[dict[str, Any]]) -> list[dict[
 
 
 # ---------------------------------------------------------------------------
+# 3b. Cross-Source Claim-Level Aggregation (Wave 5.0.2)
+# ---------------------------------------------------------------------------
+
+
+def aggregate_claim_assessments(
+    *,
+    claim_id: str,
+    claim_text: str,
+    pair_assessments: Sequence[dict[str, Any]],
+    total_linked_pairs: int,
+    skipped_unverified_count: int = 0,
+    skipped_budget_count: int = 0,
+    unresolved_conflict_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Deterministically aggregate all evaluated `(claim, evidence)` assessments for one claim.
+
+    Never collapses individual assessments: preserves supporting/contradicting evidence IDs
+    and explicit pair counts. Supporting evidence never erases a verified contradiction.
+    """
+    sup_ids: list[str] = []
+    con_ids: list[str] = []
+    sup_count = 0
+    part_count = 0
+    con_count = 0
+    unv_count = 0
+    scope_diff_count = 0
+    failed_count = 0
+
+    for a in pair_assessments:
+        eid = str(a.get("evidence_id") or "")
+        rel = str(a.get("relationship") or "unverifiable")
+        src = str(a.get("assessment_source") or "")
+        if src == "deterministic_fallback":
+            failed_count += 1
+        if rel == "supported":
+            sup_count += 1
+            if eid and eid not in sup_ids:
+                sup_ids.append(eid)
+        elif rel == "partially_supported":
+            part_count += 1
+            if eid and eid not in sup_ids:
+                sup_ids.append(eid)
+        elif rel == "contradicted":
+            con_count += 1
+            if eid and eid not in con_ids:
+                con_ids.append(eid)
+        elif rel in {"scope_mismatch", "temporal_mismatch"}:
+            scope_diff_count += 1
+        else:
+            unv_count += 1
+
+    evaluated_count = len(pair_assessments)
+    skipped_count = max(0, skipped_unverified_count) + max(0, skipped_budget_count)
+    budget_exhausted = skipped_budget_count > 0
+    coverage_complete = (
+        not budget_exhausted
+        and skipped_unverified_count == 0
+        and evaluated_count >= max(0, total_linked_pairs)
+    )
+
+    if evaluated_count == 0:
+        if budget_exhausted:
+            agg_status = "unverifiable"
+            agg_reason = "incomplete_due_to_budget_limit"
+        else:
+            agg_status = "insufficient_evidence"
+            agg_reason = "no_eligible_verified_evidence"
+    elif con_count > 0 and (sup_count > 0 or part_count > 0):
+        agg_status = "contested"
+        agg_reason = "supporting_and_contradicting_evidence_coexist"
+    elif con_count > 0 and sup_count == 0 and part_count == 0:
+        agg_status = "contradicted"
+        agg_reason = (
+            "contradicted_with_partial_coverage"
+            if (budget_exhausted or not coverage_complete)
+            else "all_eligible_sources_contradict"
+        )
+    elif scope_diff_count > 0 and sup_count == 0 and part_count == 0 and con_count == 0:
+        agg_status = "scope_or_temporal_difference"
+        agg_reason = "sources_differ_by_scope_or_time"
+    elif sup_count > 0 and con_count == 0 and part_count == 0 and unv_count == 0 and scope_diff_count == 0:
+        if budget_exhausted:
+            agg_status = "partially_supported"
+            agg_reason = "supported_so_far_budget_exhausted"
+        elif failed_count > 0:
+            agg_status = "partially_supported"
+            agg_reason = "supported_with_model_fallbacks"
+        else:
+            agg_status = "supported"
+            agg_reason = "all_eligible_sources_support"
+    elif sup_count > 0 or part_count > 0:
+        agg_status = "partially_supported"
+        if budget_exhausted:
+            agg_reason = "supported_so_far_budget_exhausted"
+        elif unv_count > 0 or scope_diff_count > 0:
+            agg_reason = "supported_with_unverifiable_or_scope_diff_sources"
+        else:
+            agg_reason = "partial_support_across_sources"
+    else:
+        agg_status = "unverifiable"
+        agg_reason = "evidence_unverifiable_or_irrelevant"
+
+    return {
+        "claim_id": claim_id,
+        "claim_preview": claim_text[:160],
+        "total_evidence_pairs": max(evaluated_count, total_linked_pairs),
+        "evaluated_pairs_count": evaluated_count,
+        "supported_pair_count": sup_count,
+        "partially_supported_pair_count": part_count,
+        "contradicted_pair_count": con_count,
+        "unverifiable_pair_count": unv_count,
+        "scope_or_temporal_diff_count": scope_diff_count,
+        "failed_pair_count": failed_count,
+        "skipped_pair_count": skipped_count,
+        "skipped_unverified_count": max(0, skipped_unverified_count),
+        "skipped_budget_count": max(0, skipped_budget_count),
+        "supporting_evidence_ids": sup_ids,
+        "contradicting_evidence_ids": con_ids,
+        "unresolved_conflict_ids": list(dict.fromkeys(unresolved_conflict_ids)),
+        "aggregated_status": agg_status,
+        "aggregation_reason": agg_reason,
+        "coverage_complete": coverage_complete,
+        "budget_exhausted": budget_exhausted,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 4. Research Sufficiency Decision Model (Workstream F)
 # ---------------------------------------------------------------------------
 

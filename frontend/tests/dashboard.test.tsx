@@ -586,4 +586,87 @@ describe("ReportDetailPage (Wave 4.9)", () => {
       expect(screen.queryByText("Semantic Evidence Assessments")).not.toBeInTheDocument();
     });
   });
+
+  it("renders cross-source contested claim aggregation and incomplete coverage alert (Wave 5.0.2)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "rep-multi-1",
+          task_id: "task-multi",
+          title: "Multi-Evidence Report",
+          confidence_level: "medium",
+          confidence_score: 0.55,
+          sources_count: 3,
+          findings_count: 1,
+          generated_at: "2026-12-22T13:00:00Z",
+          markdown_content: "Body",
+          markdown_path: null,
+          html_path: null,
+          json_path: null,
+          report_json: {
+            question_language: "en",
+            semantic_reasoning_summary: {
+              status: "partially_completed",
+              readiness: "ready",
+              pairs_assessed: 55,
+              llm_assessed_count: 55,
+              cache_hits: 0,
+              fallback_count: 0,
+              unverified_excerpt_skips: 0,
+              budget_skipped_pairs: 2,
+              assessments_total_count: 55,
+              assessments_stored_count: 50,
+              assessments_omitted_count: 5,
+              claim_aggregations: [
+                {
+                  claim_id: "f1",
+                  claim_preview: "PostgreSQL 16 uses WAL.",
+                  aggregated_status: "contested",
+                  coverage_complete: false,
+                  budget_exhausted: true,
+                  evaluated_pairs_count: 2,
+                  supported_pair_count: 1,
+                  contradicted_pair_count: 1,
+                  unverifiable_pair_count: 0,
+                },
+              ],
+              assessments: [
+                {
+                  claim_id: "f1",
+                  evidence_id: "e1",
+                  source_id: "s1",
+                  relationship: "supported",
+                  assessment_source: "hybrid_llm_validated",
+                  supporting_span_present: true,
+                  supporting_span_verified: true,
+                  duration_ms: 120.5,
+                  explanation: "Source A supports.",
+                },
+              ],
+            },
+          },
+        }),
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/reports/rep-multi-1"]}>
+        <Routes>
+          <Route path="/reports/:id" element={<ReportDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Incomplete Semantic Coverage")).toBeInTheDocument();
+      expect(screen.getByText("Cross-Source Claim Aggregations")).toBeInTheDocument();
+      expect(screen.getByText("contested")).toBeInTheDocument();
+      expect(screen.getByText("budget_exhausted")).toBeInTheDocument();
+      expect(screen.getByText("s1:e1")).toBeInTheDocument();
+      expect(screen.getByText("120.5 ms")).toBeInTheDocument();
+    });
+  });
 });

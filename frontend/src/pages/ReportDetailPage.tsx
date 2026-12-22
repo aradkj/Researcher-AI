@@ -69,7 +69,15 @@ export function ReportDetailPage() {
   const semanticAssessments = Array.isArray(semanticSummary?.assessments)
     ? (semanticSummary.assessments as Array<Record<string, unknown>>)
     : [];
+  const claimAggregations = Array.isArray(semanticSummary?.claim_aggregations)
+    ? (semanticSummary.claim_aggregations as Array<Record<string, unknown>>)
+    : [];
   const semanticStatus = String(semanticSummary?.status ?? "");
+  const semanticReadiness = String(semanticSummary?.readiness ?? "");
+  const assessmentsOmitted = Number(semanticSummary?.assessments_omitted_count ?? 0);
+  const assessmentsTotal = Number(semanticSummary?.assessments_total_count ?? semanticAssessments.length);
+  const assessmentsStored = Number(semanticSummary?.assessments_stored_count ?? semanticAssessments.length);
+  const budgetSkippedPairs = Number(semanticSummary?.budget_skipped_pairs ?? 0);
   const synthVal = (reportJson.synthesis_validation as Record<string, unknown> | undefined) ?? undefined;
   const synthWarnings = Array.isArray(synthVal?.warnings) ? (synthVal.warnings as string[]) : [];
   const synthCounts = (synthVal?.status_counts as Record<string, number> | undefined) ?? undefined;
@@ -163,8 +171,12 @@ export function ReportDetailPage() {
                 >
                   {semanticStatus}
                 </Tag>
+                {semanticReadiness && semanticReadiness !== semanticStatus && (
+                  <Tag>{semanticReadiness}</Tag>
+                )}
                 <span>
-                  LLM: {String(semanticSummary.llm_assessed_count ?? 0)} | Cache:{" "}
+                  Assessed: {String(semanticSummary.pairs_assessed ?? semanticAssessments.length)} | LLM:{" "}
+                  {String(semanticSummary.llm_assessed_count ?? 0)} | Cache:{" "}
                   {String(semanticSummary.cache_hits ?? 0)} | Fallback:{" "}
                   {String(semanticSummary.fallback_count ?? 0)} | Unverified skips:{" "}
                   {String(semanticSummary.unverified_excerpt_skips ?? 0)}
@@ -175,16 +187,62 @@ export function ReportDetailPage() {
         </Descriptions>
       </Card>
 
+      {(assessmentsOmitted > 0 || budgetSkippedPairs > 0) && (
+        <Alert
+          type="warning"
+          showIcon
+          message="Incomplete Semantic Coverage"
+          description={`Total assessed: ${assessmentsTotal} | Stored: ${assessmentsStored} | Omitted from view: ${assessmentsOmitted} | Budget-skipped pairs: ${budgetSkippedPairs}.`}
+        />
+      )}
+
+      {claimAggregations.length > 0 && (
+        <Card size="small" title="Cross-Source Claim Aggregations" dir={reportDir}>
+          <Space direction="vertical" size="small" style={{ width: "100%" }}>
+            {claimAggregations.map((agg, idx) => (
+              <div key={`agg-${String(agg.claim_id ?? idx)}`}>
+                <Space wrap size={[6, 6]}>
+                  <Tag
+                    color={
+                      agg.aggregated_status === "supported"
+                        ? "green"
+                        : agg.aggregated_status === "contested" || agg.aggregated_status === "contradicted"
+                          ? "red"
+                          : agg.aggregated_status === "partially_supported"
+                            ? "orange"
+                            : "default"
+                    }
+                  >
+                    {String(agg.aggregated_status ?? "unverifiable")}
+                  </Tag>
+                  <Tag color={agg.coverage_complete ? "blue" : "orange"}>
+                    {agg.coverage_complete ? "complete" : agg.budget_exhausted ? "budget_exhausted" : "partial"}
+                  </Tag>
+                  <span>
+                    {String(agg.claim_preview ?? agg.claim_id ?? "")} — eval:{" "}
+                    {String(agg.evaluated_pairs_count ?? 0)}, sup: {String(agg.supported_pair_count ?? 0)}, con:{" "}
+                    {String(agg.contradicted_pair_count ?? 0)}, unv: {String(agg.unverifiable_pair_count ?? 0)}
+                  </span>
+                </Space>
+              </div>
+            ))}
+          </Space>
+        </Card>
+      )}
+
       {semanticAssessments.length > 0 && (
         <Card size="small" title="Semantic Evidence Assessments" dir={reportDir}>
           <Space direction="vertical" size="small" style={{ width: "100%" }}>
-            {semanticAssessments.slice(0, 12).map((item, idx) => (
-              <div key={`${String(item.claim_id ?? idx)}-${String(item.evidence_id ?? idx)}`}>
+            {semanticAssessments.map((item, idx) => (
+              <div key={`${String(item.claim_id ?? idx)}-${String(item.evidence_id ?? idx)}-${idx}`}>
                 <Space wrap size={[6, 6]}>
                   <Tag>{String(item.relationship ?? "unverifiable")}</Tag>
                   <Tag color={item.assessment_source === "hybrid_llm_validated" ? "blue" : "default"}>
                     {String(item.assessment_source ?? "deterministic_only")}
                   </Tag>
+                  {Boolean(item.source_id || item.evidence_id) && (
+                    <Tag>{String(item.source_id || "")}:{String(item.evidence_id || "")}</Tag>
+                  )}
                   {Boolean(item.supporting_span_present) && (
                     <Tag color={item.supporting_span_verified ? "green" : "red"}>
                       sup-span: {item.supporting_span_verified ? "verified" : "failed"}
@@ -197,6 +255,9 @@ export function ReportDetailPage() {
                   )}
                   {Boolean(item.fallback_reason) && (
                     <Tag color="orange">fallback: {String(item.fallback_reason)}</Tag>
+                  )}
+                  {typeof item.duration_ms === "number" && (
+                    <span>{item.duration_ms.toFixed(1)} ms</span>
                   )}
                   <span>{String(item.explanation ?? "")}</span>
                 </Space>
