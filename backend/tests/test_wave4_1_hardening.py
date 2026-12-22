@@ -23,6 +23,7 @@ from app.db.models import LangGraphCheckpoint, ResearchTask
 from app.integrations.ollama.client import (
     OllamaClient,
     OllamaHealthResult,
+    OllamaInstalledModelsResult,
     OllamaModelInfo,
     OllamaRunningModelsResult,
     extract_json_object,
@@ -374,7 +375,17 @@ async def test_w41_ollama_service_sync_and_inference(isolated_db) -> None:
             "app.integrations.ollama.client.OllamaClient.observe_running_models",
             new=AsyncMock(return_value=OllamaRunningModelsResult(status="available", models=[])),
         ),
-        patch("app.integrations.ollama.client.OllamaClient.list_models", new=AsyncMock(return_value=discovered)),
+        patch(
+            "app.integrations.ollama.client.OllamaClient.observe_installed_models",
+            new=AsyncMock(
+                return_value=OllamaInstalledModelsResult(
+                    status="available",
+                    models=discovered,
+                    inventory_complete=True,
+                    trustworthy_for_persistence=True,
+                )
+            ),
+        ),
     ):
         status = await ollama_service.sync_and_get_models_status_async()
         assert status.ollama_connected is True

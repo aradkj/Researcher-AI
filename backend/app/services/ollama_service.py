@@ -41,14 +41,16 @@ def _persist_discovered_models(
     *,
     default_model: str,
     num_ctx: int,
+    inventory_complete: bool = True,
 ) -> list[ModelOut]:
     discovered_names = {m.name for m in discovered}
     now = datetime.now(UTC)
     with db_session() as db:
         repo = ConfigRepository(db)
-        for row in repo.list_models():
-            if row.name not in discovered_names:
-                row.is_available = False
+        if inventory_complete:
+            for row in repo.list_models():
+                if row.name not in discovered_names:
+                    row.is_available = False
         for info in discovered:
             existing = repo.get_model(info.name)
             if existing is None:
@@ -62,11 +64,11 @@ def _persist_discovered_models(
                     is_available=True,
                     is_default=(info.name == default_model),
                     num_ctx=num_ctx,
-                    last_verified_at=now,
+                    last_verified_at=now if inventory_complete else None,
                     metadata_json=info.details,
                 )
                 db.add(existing)
-            else:
+            elif inventory_complete:
                 existing.family = info.family
                 existing.parameter_size = info.parameter_size
                 existing.quantization = info.quantization
@@ -76,6 +78,9 @@ def _persist_discovered_models(
                 existing.last_verified_at = now
                 existing.metadata_json = info.details
                 existing.is_default = info.name == default_model
+            else:
+                # Partial inventory: confirm presence only; preserve trusted metadata & verification timestamp.
+                existing.is_available = True
         db.flush()
         return [ModelOut.model_validate(r) for r in repo.list_models()]
 
@@ -99,20 +104,30 @@ async def sync_and_get_models_status_async() -> ModelsStatusResponse:
         running_models = (
             running_obs.models if running_obs.status in {"available", "degraded"} else []
         )
-        try:
-            discovered = await client.list_models()
+        installed_obs = await client.observe_installed_models()
+        if installed_obs.trustworthy_for_persistence:
             models_out = await asyncio.to_thread(
                 _persist_discovered_models,
-                discovered,
+                installed_obs.models,
                 default_model=default_model,
                 num_ctx=client.num_ctx,
+                inventory_complete=True,
             )
             if running_obs.status != "available":
                 error = running_obs.message
-        except ExternalServiceError as exc:
-            error = exc.message
-        except Exception:
-            error = "Failed to discover installed Ollama models."
+        elif installed_obs.status == "degraded" and installed_obs.models:
+            # Partial inventory: never mark absent models unavailable or overwrite trusted metadata.
+            models_out = await asyncio.to_thread(
+                _persist_discovered_models,
+                installed_obs.models,
+                default_model=default_model,
+                num_ctx=client.num_ctx,
+                inventory_complete=False,
+            )
+            error = installed_obs.message
+        else:
+            # Failed/invalid inventory: preserve existing DB state untouched.
+            error = installed_obs.message or "Failed to discover installed Ollama models."
     else:
         error = health.message or "Ollama server is unreachable."
 

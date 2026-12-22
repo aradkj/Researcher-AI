@@ -92,6 +92,8 @@ class OllamaInstalledModelsResult:
     error_code: str | None = None
     message: str = ""
     malformed_entries_count: int = 0
+    inventory_complete: bool = False
+    trustworthy_for_persistence: bool = False
 
 
 @dataclass(slots=True)
@@ -356,6 +358,8 @@ class OllamaClient:
                 error_code=None,
                 message=f"{len(models)} installed model(s) discovered.",
                 malformed_entries_count=0,
+                inventory_complete=True,
+                trustworthy_for_persistence=True,
             )
         except httpx.HTTPError as exc:
             typed = _classify_httpx_exception(exc, operation="list_models", timeout=timeout)
@@ -529,15 +533,25 @@ class OllamaClient:
                 await client.aclose()
 
     async def list_running_models(self, *, strict: bool = True) -> list[dict[str, Any]]:
-        """Return running model entries; raises typed `OllamaTransportError` on failure when `strict=True`."""
+        """Return running model entries; raises typed `OllamaTransportError` on any non-available status when `strict=True`."""
         res = await self.observe_running_models()
-        if strict and res.status == "unavailable":
-            if res.error_code and res.error_code.endswith("_timeout"):
-                t_type = res.error_code.replace("_timeout", "")
-                raise OllamaTimeoutError(res.message, timeout_type=t_type)
-            raise OllamaConnectionError(res.message)
-        if strict and res.status == "invalid_response":
-            raise OllamaInvalidResponseError(res.message)
+        if strict and res.status != "available":
+            if res.status == "unavailable":
+                if res.error_code and res.error_code.endswith("_timeout"):
+                    t_type = res.error_code.replace("_timeout", "")
+                    raise OllamaTimeoutError(res.message, timeout_type=t_type)
+                raise OllamaConnectionError(res.message)
+            if res.status == "invalid_response":
+                raise OllamaInvalidResponseError(res.message)
+            if res.error_code == "http_server_error":
+                raise OllamaHTTPError(res.message, http_status=500, error_code="http_server_error")
+            if res.error_code == "http_client_error":
+                raise OllamaHTTPError(res.message, http_status=400, error_code="http_client_error")
+            if res.error_code == "partial_malformed_response":
+                raise OllamaInvalidResponseError(res.message)
+            if res.error_code == "protocol_error":
+                raise OllamaProtocolError(res.message)
+            raise OllamaUnexpectedError(res.message)
         return res.models
 
     async def assess_runtime_readiness(
@@ -611,6 +625,19 @@ class OllamaClient:
         names = {m.name for m in installed_obs.models}
         metadata_valid = installed_obs.malformed_entries_count == 0
         if target not in names:
+            # Fail-closed: absence from a partial/degraded inventory NEVER proves model is not installed.
+            if not installed_obs.inventory_complete:
+                return OllamaRuntimeReadiness(
+                    state="unknown",
+                    service_available=True,
+                    model_installed=None,
+                    model_metadata_valid=False,
+                    error_code=installed_obs.error_code or "partial_malformed_response",
+                    message=f"Cannot confirm whether model '{target}' is installed because discovery was incomplete.",
+                    running_models_status=running.status,
+                    running_models_count=running_count,
+                    malformed_entries_count=total_malformed,
+                )
             return OllamaRuntimeReadiness(
                 state="model_not_installed",
                 service_available=True,
