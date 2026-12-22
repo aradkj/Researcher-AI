@@ -269,6 +269,8 @@ class OllamaClient:
                 status=typed.error_code,
                 error_code=typed.error_code,
                 message=typed.message,
+                http_status=typed.http_status,
+                retryable=typed.retryable,
             )
         except Exception:
             latency = int((time.perf_counter() - start) * 1000)
