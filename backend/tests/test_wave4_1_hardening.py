@@ -309,7 +309,9 @@ async def test_w41_ollama_client_full_error_and_success_paths() -> None:
         models = await client.list_models()
         assert len(models) == 1 and models[0].quantization == "Q4_K_M"
 
-        assert await client.list_running_models() == []
+        with pytest.raises(ExternalServiceError):
+            await client.list_running_models()
+        assert await client.list_running_models(strict=False) == []
 
         res = await client.chat("qwen2.5:7b-instruct", [{"role": "user", "content": "hi"}], json_mode=True)
         assert res.content == "OK" and res.eval_count == 2

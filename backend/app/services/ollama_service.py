@@ -96,7 +96,9 @@ async def sync_and_get_models_status_async() -> ModelsStatusResponse:
 
     if connected:
         running_obs = await client.observe_running_models()
-        running_models = running_obs.models if running_obs.status == "available" else []
+        running_models = (
+            running_obs.models if running_obs.status in {"available", "degraded"} else []
+        )
         try:
             discovered = await client.list_models()
             models_out = await asyncio.to_thread(

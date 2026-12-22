@@ -55,6 +55,20 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
                 extraction_failures_count=len(state.get("extraction_failures", [])),
                 truncated_sources_count=int(state.get("truncated_sources_count", 0)),
             )
+            sufficiency_empty = evaluate_research_sufficiency(
+                subquestions_count=len(subquestions),
+                gaps_count=len(subquestions),
+                supported_count=0,
+                partial_count=0,
+                contradicted_count=0,
+                independent_domains=0,
+                confidence_level=breakdown.level,
+                has_search_errors=bool(state.get("search_errors")),
+                provider_configured=deps.search_provider.is_configured(),
+                search_exhausted=int(state.get("searches_executed", 0)) >= max(1, int(state.get("max_searches", 12))),
+                max_iterations_reached=int(state.get("iteration", 0)) >= max(1, int(state.get("max_iterations", 2))),
+                semantic_status=str((state.get("semantic_reasoning_summary") or {}).get("status") or ""),
+            )
             ev = await notify(
                 deps,
                 "evidence_evaluation",
@@ -66,6 +80,7 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
                 "confidence_level": breakdown.level,
                 "confidence_score": breakdown.score,
                 "confidence_breakdown": breakdown.model_dump(),
+                "research_sufficiency": sufficiency_empty,
                 "truncation_metrics": truncation_metrics,
                 "contradictions": list(state.get("contradictions", [])),
                 "gaps": subquestions,

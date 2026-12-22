@@ -74,12 +74,24 @@ class OllamaHealthResult:
 
 @dataclass(slots=True)
 class OllamaRunningModelsResult:
-    """Structured result distinguishing zero running models from observation failure."""
+    """Structured result distinguishing zero running models from observation/partial failure."""
 
     status: RunningModelsStatus
     models: list[dict[str, Any]] = field(default_factory=list)
     error_code: str | None = None
     message: str = ""
+    malformed_entries_count: int = 0
+
+
+@dataclass(slots=True)
+class OllamaInstalledModelsResult:
+    """Structured result distinguishing empty installed models from partial/failed discovery."""
+
+    status: RunningModelsStatus
+    models: list[OllamaModelInfo] = field(default_factory=list)
+    error_code: str | None = None
+    message: str = ""
+    malformed_entries_count: int = 0
 
 
 @dataclass(slots=True)
@@ -89,12 +101,14 @@ class OllamaRuntimeReadiness:
     state: RuntimeReadinessState
     service_available: bool
     model_installed: bool | None = None
+    model_metadata_valid: bool | None = None
     inference_checked: bool = False
     inference_succeeded: bool | None = None
     error_code: str | None = None
     message: str = ""
     running_models_status: RunningModelsStatus | None = None
     running_models_count: int | None = None
+    malformed_entries_count: int = 0
 
 
 def _classify_httpx_exception(
@@ -264,6 +278,97 @@ class OllamaClient:
         res = await self.check_health_detailed()
         return res.reachable, res.latency_ms, res.message
 
+    async def observe_installed_models(self) -> OllamaInstalledModelsResult:
+        """Query `/api/tags` and distinguish empty lists, partial malformed entries, and failures."""
+        timeout = 10.0
+        client, owns = self._client(timeout=timeout)
+        try:
+            resp = await client.get(f"{self.base_url}/api/tags")
+            if resp.status_code >= 400:
+                code = "http_server_error" if resp.status_code >= 500 else "http_client_error"
+                return OllamaInstalledModelsResult(
+                    status="degraded",
+                    models=[],
+                    error_code=code,
+                    message=f"Failed to list Ollama models (HTTP {resp.status_code}).",
+                )
+            try:
+                payload = resp.json()
+            except (json.JSONDecodeError, ValueError):
+                return OllamaInstalledModelsResult(
+                    status="invalid_response",
+                    models=[],
+                    error_code="invalid_json",
+                    message="Ollama `/api/tags` returned invalid JSON.",
+                )
+            if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+                return OllamaInstalledModelsResult(
+                    status="invalid_response",
+                    models=[],
+                    error_code="invalid_json",
+                    message="Ollama `/api/tags` response is missing a valid `models` list.",
+                )
+            models: list[OllamaModelInfo] = []
+            malformed = 0
+            for entry in payload["models"]:
+                if not isinstance(entry, dict):
+                    malformed += 1
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    malformed += 1
+                    continue
+                raw_details = entry.get("details")
+                details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
+                raw_size = entry.get("size")
+                size_bytes: int | None = None
+                if isinstance(raw_size, (int, float)) and not isinstance(raw_size, bool):
+                    size_bytes = int(raw_size)
+                models.append(
+                    OllamaModelInfo(
+                        name=name,
+                        family=str(details.get("family") or ""),
+                        parameter_size=str(details.get("parameter_size") or ""),
+                        quantization=str(details.get("quantization_level") or ""),
+                        size_bytes=size_bytes,
+                        details=details,
+                    )
+                )
+            if malformed > 0:
+                if not models:
+                    return OllamaInstalledModelsResult(
+                        status="invalid_response",
+                        models=[],
+                        error_code="invalid_schema",
+                        message=f"Ollama `/api/tags` contained only malformed entries ({malformed}).",
+                        malformed_entries_count=malformed,
+                    )
+                return OllamaInstalledModelsResult(
+                    status="degraded",
+                    models=models,
+                    error_code="partial_malformed_response",
+                    message=f"Discovered {len(models)} model(s) with {malformed} malformed entry(ies) skipped.",
+                    malformed_entries_count=malformed,
+                )
+            return OllamaInstalledModelsResult(
+                status="available",
+                models=models,
+                error_code=None,
+                message=f"{len(models)} installed model(s) discovered.",
+                malformed_entries_count=0,
+            )
+        except httpx.HTTPError as exc:
+            typed = _classify_httpx_exception(exc, operation="list_models", timeout=timeout)
+            return OllamaInstalledModelsResult(
+                status="unavailable" if isinstance(typed, (OllamaConnectionError, OllamaTimeoutError)) else "degraded",
+                models=[],
+                error_code=typed.error_code,
+                message=typed.message,
+            )
+        finally:
+            if owns:
+                await client.aclose()
+
     async def list_models(self) -> list[OllamaModelInfo]:
         """Discover locally pulled models via `/api/tags`.
 
@@ -355,11 +460,14 @@ class OllamaClient:
                     message="Ollama `/api/ps` response is missing a valid `models` list.",
                 )
             normalized: list[dict[str, Any]] = []
+            malformed = 0
             for entry in data["models"]:
                 if not isinstance(entry, dict):
+                    malformed += 1
                     continue
                 name = str(entry.get("name") or entry.get("model") or "").strip()
                 if not name:
+                    malformed += 1
                     continue
                 raw_details = entry.get("details")
                 details: dict[str, Any] = raw_details if isinstance(raw_details, dict) else {}
@@ -378,11 +486,28 @@ class OllamaClient:
                         "quantization": details.get("quantization_level") or None,
                     }
                 )
+            if malformed > 0:
+                if not normalized:
+                    return OllamaRunningModelsResult(
+                        status="invalid_response",
+                        models=[],
+                        error_code="invalid_schema",
+                        message=f"Ollama `/api/ps` contained only malformed entries ({malformed}).",
+                        malformed_entries_count=malformed,
+                    )
+                return OllamaRunningModelsResult(
+                    status="degraded",
+                    models=normalized,
+                    error_code="partial_malformed_response",
+                    message=f"Observed {len(normalized)} running model(s) with {malformed} malformed entry(ies) skipped.",
+                    malformed_entries_count=malformed,
+                )
             return OllamaRunningModelsResult(
                 status="available",
                 models=normalized,
                 error_code=None,
                 message=f"{len(normalized)} running model(s) observed.",
+                malformed_entries_count=0,
             )
         except httpx.HTTPError as exc:
             typed = _classify_httpx_exception(exc, operation="list_running_models", timeout=timeout)
@@ -403,9 +528,16 @@ class OllamaClient:
             if owns:
                 await client.aclose()
 
-    async def list_running_models(self) -> list[dict[str, Any]]:
-        """Backward-compatible wrapper returning running model entries list."""
+    async def list_running_models(self, *, strict: bool = True) -> list[dict[str, Any]]:
+        """Return running model entries; raises typed `OllamaTransportError` on failure when `strict=True`."""
         res = await self.observe_running_models()
+        if strict and res.status == "unavailable":
+            if res.error_code and res.error_code.endswith("_timeout"):
+                t_type = res.error_code.replace("_timeout", "")
+                raise OllamaTimeoutError(res.message, timeout_type=t_type)
+            raise OllamaConnectionError(res.message)
+        if strict and res.status == "invalid_response":
+            raise OllamaInvalidResponseError(res.message)
         return res.models
 
     async def assess_runtime_readiness(
@@ -415,7 +547,7 @@ class OllamaClient:
         probe_inference: bool = False,
         probe_timeout_seconds: int = 15,
     ) -> OllamaRuntimeReadiness:
-        """Separately evaluate service availability, model installation, and optional inference.
+        """Separately evaluate service availability, model installation, metadata validity, and optional inference.
 
         Never pulls, loads, unloads, or deletes models. Does NOT run inference unless
         `probe_inference=True` is explicitly requested.
@@ -435,51 +567,60 @@ class OllamaClient:
             )
 
         running = await self.observe_running_models()
-        running_count = len(running.models) if running.status == "available" else None
+        running_count = len(running.models) if running.status in {"available", "degraded"} else None
         target = model_name.strip()
         if not target:
             return OllamaRuntimeReadiness(
                 state="service_available",
                 service_available=True,
                 model_installed=None,
+                model_metadata_valid=None,
                 message="Ollama service is reachable; no target model specified.",
                 running_models_status=running.status,
                 running_models_count=running_count,
+                malformed_entries_count=running.malformed_entries_count,
             )
 
-        try:
-            installed = await self.list_models()
-        except OllamaInvalidResponseError as exc:
+        installed_obs = await self.observe_installed_models()
+        total_malformed = running.malformed_entries_count + installed_obs.malformed_entries_count
+        if installed_obs.status == "invalid_response":
             return OllamaRuntimeReadiness(
                 state="invalid_runtime_response",
                 service_available=True,
                 model_installed=None,
-                error_code=exc.error_code,
-                message=exc.message,
+                model_metadata_valid=False,
+                error_code=installed_obs.error_code,
+                message=installed_obs.message,
                 running_models_status=running.status,
                 running_models_count=running_count,
+                malformed_entries_count=total_malformed,
             )
-        except OllamaTransportError as exc:
+        if installed_obs.status == "unavailable" or (installed_obs.status == "degraded" and not installed_obs.models):
             return OllamaRuntimeReadiness(
                 state="unknown",
                 service_available=True,
                 model_installed=None,
-                error_code=exc.error_code,
-                message=exc.message,
+                model_metadata_valid=None,
+                error_code=installed_obs.error_code,
+                message=installed_obs.message,
                 running_models_status=running.status,
                 running_models_count=running_count,
+                malformed_entries_count=total_malformed,
             )
 
-        names = {m.name for m in installed}
+        names = {m.name for m in installed_obs.models}
+        metadata_valid = installed_obs.malformed_entries_count == 0
         if target not in names:
             return OllamaRuntimeReadiness(
                 state="model_not_installed",
                 service_available=True,
                 model_installed=False,
+                model_metadata_valid=metadata_valid,
                 error_code="model_not_installed",
                 message=f"Model '{target}' is not installed in Ollama.",
                 running_models_status=running.status,
                 running_models_count=running_count,
+                malformed_entries_count=total_malformed,
             )
 
         if not probe_inference:
@@ -487,10 +628,17 @@ class OllamaClient:
                 state="model_available",
                 service_available=True,
                 model_installed=True,
+                model_metadata_valid=metadata_valid,
                 inference_checked=False,
-                message=f"Model '{target}' is installed in Ollama (inference not probed).",
+                error_code=installed_obs.error_code,
+                message=(
+                    f"Model '{target}' is installed in Ollama with {installed_obs.malformed_entries_count} malformed metadata entry(ies) skipped (inference not probed)."
+                    if not metadata_valid
+                    else f"Model '{target}' is installed in Ollama (inference not probed)."
+                ),
                 running_models_status=running.status,
                 running_models_count=running_count,
+                malformed_entries_count=total_malformed,
             )
 
         try:
@@ -504,23 +652,27 @@ class OllamaClient:
                 state="inference_ready",
                 service_available=True,
                 model_installed=True,
+                model_metadata_valid=metadata_valid,
                 inference_checked=True,
                 inference_succeeded=True,
                 message=f"Model '{target}' completed an explicit inference probe.",
                 running_models_status=running.status,
                 running_models_count=running_count,
+                malformed_entries_count=total_malformed,
             )
         except OllamaTransportError as exc:
             return OllamaRuntimeReadiness(
                 state="inference_failed",
                 service_available=True,
                 model_installed=True,
+                model_metadata_valid=metadata_valid,
                 inference_checked=True,
                 inference_succeeded=False,
                 error_code=exc.error_code,
                 message=exc.message,
                 running_models_status=running.status,
                 running_models_count=running_count,
+                malformed_entries_count=total_malformed,
             )
 
     async def chat(
