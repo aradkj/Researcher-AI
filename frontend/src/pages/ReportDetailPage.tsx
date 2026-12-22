@@ -65,6 +65,11 @@ export function ReportDetailPage() {
   const researchOutcome = String(reportJson.research_outcome ?? "");
   const freshness = (reportJson.freshness_summary as Record<string, unknown> | undefined) ?? undefined;
   const sufficiency = (reportJson.research_sufficiency as Record<string, unknown> | undefined) ?? undefined;
+  const semanticSummary = (reportJson.semantic_reasoning_summary as Record<string, unknown> | undefined) ?? undefined;
+  const semanticAssessments = Array.isArray(semanticSummary?.assessments)
+    ? (semanticSummary.assessments as Array<Record<string, unknown>>)
+    : [];
+  const semanticStatus = String(semanticSummary?.status ?? "");
   const synthVal = (reportJson.synthesis_validation as Record<string, unknown> | undefined) ?? undefined;
   const synthWarnings = Array.isArray(synthVal?.warnings) ? (synthVal.warnings as string[]) : [];
   const synthCounts = (synthVal?.status_counts as Record<string, number> | undefined) ?? undefined;
@@ -142,8 +147,64 @@ export function ReportDetailPage() {
               <span>{String(sufficiency.explanation ?? "")}</span>
             </Descriptions.Item>
           )}
+          {semanticSummary && Boolean(semanticStatus) && (
+            <Descriptions.Item label="Semantic Reasoning" span={3}>
+              <Space wrap size={[6, 6]}>
+                <Tag
+                  color={
+                    semanticStatus === "completed"
+                      ? "green"
+                      : semanticStatus === "completed_with_fallbacks" || semanticStatus === "partially_completed"
+                        ? "orange"
+                        : semanticStatus === "unavailable" || semanticStatus === "failed"
+                          ? "red"
+                          : "default"
+                  }
+                >
+                  {semanticStatus}
+                </Tag>
+                <span>
+                  LLM: {String(semanticSummary.llm_assessed_count ?? 0)} | Cache:{" "}
+                  {String(semanticSummary.cache_hits ?? 0)} | Fallback:{" "}
+                  {String(semanticSummary.fallback_count ?? 0)} | Unverified skips:{" "}
+                  {String(semanticSummary.unverified_excerpt_skips ?? 0)}
+                </span>
+              </Space>
+            </Descriptions.Item>
+          )}
         </Descriptions>
       </Card>
+
+      {semanticAssessments.length > 0 && (
+        <Card size="small" title="Semantic Evidence Assessments" dir={reportDir}>
+          <Space direction="vertical" size="small" style={{ width: "100%" }}>
+            {semanticAssessments.slice(0, 12).map((item, idx) => (
+              <div key={`${String(item.claim_id ?? idx)}-${String(item.evidence_id ?? idx)}`}>
+                <Space wrap size={[6, 6]}>
+                  <Tag>{String(item.relationship ?? "unverifiable")}</Tag>
+                  <Tag color={item.assessment_source === "hybrid_llm_validated" ? "blue" : "default"}>
+                    {String(item.assessment_source ?? "deterministic_only")}
+                  </Tag>
+                  {Boolean(item.supporting_span_present) && (
+                    <Tag color={item.supporting_span_verified ? "green" : "red"}>
+                      sup-span: {item.supporting_span_verified ? "verified" : "failed"}
+                    </Tag>
+                  )}
+                  {Boolean(item.contradicting_span_present) && (
+                    <Tag color={item.contradicting_span_verified ? "green" : "red"}>
+                      con-span: {item.contradicting_span_verified ? "verified" : "failed"}
+                    </Tag>
+                  )}
+                  {Boolean(item.fallback_reason) && (
+                    <Tag color="orange">fallback: {String(item.fallback_reason)}</Tag>
+                  )}
+                  <span>{String(item.explanation ?? "")}</span>
+                </Space>
+              </div>
+            ))}
+          </Space>
+        </Card>
+      )}
 
       {synthWarnings.length > 0 && (
         <Alert

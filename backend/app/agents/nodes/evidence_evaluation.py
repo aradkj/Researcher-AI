@@ -189,6 +189,19 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             if len(follow_up) >= 3:
                 break
         needs_more = bool(data.get("needs_more_research", False)) or (bool(gaps) and len(findings) < 3)
+        c_groups = list(state.get("contradiction_groups") or [])
+        unresolved_groups = sum(
+            1 for g in c_groups if isinstance(g, dict) and g.get("resolution_status") == "unresolved"
+        )
+        apparent_diffs = sum(
+            1
+            for g in c_groups
+            if isinstance(g, dict) and g.get("resolution_status") == "apparent_context_difference"
+        )
+        sem_summary = dict(state.get("semantic_reasoning_summary") or {})
+        unverifiable_count = sum(
+            1 for f in findings if f.get("verification_status") == "unverifiable"
+        )
         sufficiency = evaluate_research_sufficiency(
             subquestions_count=len(subquestions),
             gaps_count=len(gaps),
@@ -201,6 +214,13 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             fresh_count=int(freshness_summary["fresh_count"]),
             temporal_intent=temporal_intent,
             has_search_errors=bool(state.get("search_errors")),
+            unresolved_contradiction_groups=unresolved_groups,
+            apparent_context_differences=apparent_diffs,
+            provider_configured=deps.search_provider.is_configured(),
+            search_exhausted=int(state.get("searches_executed", 0)) >= max(1, int(state.get("max_searches", 12))),
+            max_iterations_reached=int(state.get("iteration", 0)) >= max(1, int(state.get("max_iterations", 2))),
+            semantic_status=str(sem_summary.get("status") or ""),
+            unverifiable_count=unverifiable_count,
         )
 
         ev = await notify(

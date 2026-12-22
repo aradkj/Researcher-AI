@@ -971,6 +971,9 @@ async def _execute_research_task(
                     fetch_semaphore=fetch_sem,
                     emit_event=on_stage_event,
                     is_cancelled=check_cancelled,
+                    semantic_reasoning_enabled=settings.semantic_reasoning_enabled,
+                    semantic_reasoning_timeout_seconds=settings.semantic_reasoning_timeout_seconds,
+                    semantic_reasoning_max_pairs=settings.semantic_reasoning_max_pairs,
                 )
                 checkpointer = SQLAlchemyCheckpointSaver(db_session)
                 graph_params = inspect.signature(build_research_graph).parameters

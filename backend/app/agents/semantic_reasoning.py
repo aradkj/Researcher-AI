@@ -36,14 +36,15 @@ from app.agents.research_quality import (
     has_hedging,
     has_negation,
     normalize_digits,
-    verify_excerpt_in_source,
 )
 from app.core.logging import get_logger
 from app.integrations.ollama.client import OllamaClient, extract_json_object
 
 logger = get_logger(__name__)
 
-_POLICY_VERSION = "wave5.0_v1"
+_POLICY_VERSION = "wave5.0.1_v1"
+_MAX_EXPLANATION_CHARS = 300
+_MAX_LLM_RESPONSE_CHARS = 8_000
 
 SemanticRelationship = Literal[
     "supported",
@@ -89,6 +90,8 @@ class ResearchIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     original_question: str
+    normalized_question: str = ""
+    analysis_question: str = ""
     objective: str = ""
     subject: str = ""
     language: str = "unknown"
@@ -108,17 +111,18 @@ def extract_research_intent(
     objective: str = "",
     question_language: str = "unknown",
 ) -> ResearchIntent:
-    """Deterministically extract structured research intent while preserving `original_question`."""
-    orig = normalize_query_text(raw_question)
-    norm_d = normalize_digits(orig)
-    versions = extract_versions(norm_d)
-    dates = extract_dates_and_years(norm_d)
-    entities = extract_entities(orig)
-    comparison_required = bool(_COMPARISON_RE.search(orig))
-    exclusions = [m.group(0).strip() for m in _EXCLUSION_RE.finditer(orig)]
+    """Deterministically extract structured research intent while preserving `original_question` verbatim."""
+    raw_verbatim = raw_question if isinstance(raw_question, str) else str(raw_question)
+    normalized_q = normalize_query_text(raw_verbatim)
+    analysis_q = normalize_digits(normalized_q)
+    versions = extract_versions(analysis_q)
+    dates = extract_dates_and_years(analysis_q)
+    entities = extract_entities(normalized_q)
+    comparison_required = bool(_COMPARISON_RE.search(normalized_q))
+    exclusions = [m.group(0).strip() for m in _EXCLUSION_RE.finditer(normalized_q)]
 
     constraints: list[str] = []
-    if has_negation(orig):
+    if has_negation(normalized_q):
         constraints.append("preserves_negation")
     if versions:
         constraints.append(f"versions:{','.join(versions)}")
@@ -129,24 +133,26 @@ def extract_research_intent(
     if exclusions:
         constraints.append("explicit_exclusion")
 
-    temporal_scope = detect_temporal_intent(orig)
+    temporal_scope = detect_temporal_intent(normalized_q)
     ambiguities: list[str] = []
     assumptions: list[str] = []
-    tokens = content_tokens(orig)
+    tokens = content_tokens(normalized_q)
     if len(tokens) <= 1:
         ambiguities.append("Question subject is underspecified.")
-    if _AMBIGUOUS_PRONOUN_RE.search(orig):
+    if _AMBIGUOUS_PRONOUN_RE.search(normalized_q):
         ambiguities.append("Question starts with an unresolved demonstrative/pronoun.")
-    if comparison_required and len(entities) < 2 and not re.search(r"\b(?:vs\.?|versus)\b|در\s+مقابل", orig, re.IGNORECASE):
+    if comparison_required and len(entities) < 2 and not re.search(r"\b(?:vs\.?|versus)\b|در\s+مقابل", normalized_q, re.IGNORECASE):
         ambiguities.append("Comparison requested without clearly named subjects or dimension.")
     if temporal_scope == "current" and not dates:
         assumptions.append("Interpreted as current state as of execution date.")
 
-    needs_clarification = len(tokens) <= 1 or bool(_AMBIGUOUS_PRONOUN_RE.search(orig))
-    subject = entities[0] if entities else (orig[:60] if orig else "")
+    needs_clarification = len(tokens) <= 1 or bool(_AMBIGUOUS_PRONOUN_RE.search(normalized_q))
+    subject = entities[0] if entities else (normalized_q[:60] if normalized_q else "")
     return ResearchIntent(
-        original_question=orig,
-        objective=objective or f"Investigate: {orig}",
+        original_question=raw_verbatim,
+        normalized_question=normalized_q,
+        analysis_question=analysis_q,
+        objective=objective or f"Investigate: {normalized_q}",
         subject=subject,
         language=question_language,
         temporal_scope=temporal_scope,
@@ -180,6 +186,26 @@ class _LLMAssessmentOutput(BaseModel):
     insufficient_context: bool = False
 
 
+SpanValidationStatus = Literal["not_present", "verified", "failed"]
+
+
+def _validate_span_verbatim(span: str, source_excerpt: str) -> tuple[bool, bool, str | None]:
+    """Strictly verify a single span is an exact verbatim substring of `source_excerpt`.
+
+    Does NOT normalize Unicode, Persian/Arabic character variants, or ZWNJ so altered
+    quotations cannot pass as verbatim evidence.
+    Returns `(is_present, is_verified, failure_reason)`.
+    """
+    stripped = span.strip() if isinstance(span, str) else ""
+    if not stripped:
+        return False, False, None
+    if not source_excerpt:
+        return True, False, "empty_source_excerpt"
+    if stripped in source_excerpt:
+        return True, True, None
+    return True, False, "not_verbatim_in_excerpt"
+
+
 class SemanticAssessment(BaseModel):
     """Independently validated hybrid assessment of one `(claim, evidence)` pair."""
 
@@ -198,6 +224,12 @@ class SemanticAssessment(BaseModel):
     confidence_band: ConfidenceBand = "low"
     insufficient_context: bool = False
     span_verified: bool = False
+    supporting_span_present: bool = False
+    supporting_span_verified: bool = False
+    contradicting_span_present: bool = False
+    contradicting_span_verified: bool = False
+    span_validation_status: SpanValidationStatus = "not_present"
+    span_validation_failure_reason: str | None = None
     assessment_source: Literal[
         "hybrid_llm_validated",
         "deterministic_only",
@@ -206,6 +238,7 @@ class SemanticAssessment(BaseModel):
     fallback_reason: str | None = None
     model_name: str | None = None
     duration_ms: float | None = None
+    cache_hit: bool = False
 
 
 def _build_semantic_prompt(
@@ -457,7 +490,9 @@ class SemanticReasoningEngine:
         ev_lang = str(evidence_record.get("source_language") or "unknown")
         ck = self._cache_key(claim_text, ev_text, claim_language, ev_lang)
         if ck in self._cache:
-            return self._cache[ck].model_copy(update={"claim_id": claim_id, "evidence_id": det.evidence_id})
+            return self._cache[ck].model_copy(
+                update={"claim_id": claim_id, "evidence_id": det.evidence_id, "cache_hit": True}
+            )
 
         prompt = _build_semantic_prompt(
             claim_text=claim_text,
@@ -482,10 +517,25 @@ class SemanticReasoningEngine:
                     timeout_seconds=self._timeout_seconds,
                 )
             duration_ms = round((time.monotonic() - t0) * 1000, 1)
-            parsed = _LLMAssessmentOutput.model_validate(extract_json_object(res.content))
+            raw_content = str(getattr(res, "content", "") or "")
+            if len(raw_content) > _MAX_LLM_RESPONSE_CHARS:
+                raise ValueError("LLM semantic assessment response exceeded size limit.")
+            parsed = _LLMAssessmentOutput.model_validate(extract_json_object(raw_content))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             duration_ms = round((time.monotonic() - t0) * 1000, 1)
-            reason = "timeout" if any(k in str(exc).lower() for k in ("timeout", "timed out")) else "llm_or_schema_error"
+            err_l = str(exc).lower()
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+                k in err_l for k in ("timeout", "timed out")
+            ):
+                reason = "timeout"
+            elif isinstance(exc, (ConnectionError, OSError)) or any(
+                k in err_l for k in ("connection refused", "connection reset", "unreachable", "failed to connect")
+            ):
+                reason = "connection_error"
+            else:
+                reason = "invalid_json_or_schema"
             logger.warning("semantic_assessment_fallback", reason=reason, duration_ms=duration_ms)
             return _deterministic_pair_assessment(
                 claim_id=claim_id,
@@ -496,13 +546,17 @@ class SemanticReasoningEngine:
                 duration_ms=duration_ms,
             )
 
-        # Independently verify returned verbatim spans against actual supplied excerpt
-        span_to_check = parsed.supporting_span or parsed.contradicting_span
-        span_ok = True
-        if span_to_check.strip():
-            span_ok, _loc = verify_excerpt_in_source(span_to_check, ev_text)
-        if span_to_check.strip() and not span_ok:
-            return _deterministic_pair_assessment(
+        # Independently verify BOTH returned verbatim spans against actual supplied excerpt
+        sup_present, sup_verified, sup_err = _validate_span_verbatim(parsed.supporting_span, ev_text)
+        con_present, con_verified, con_err = _validate_span_verbatim(parsed.contradicting_span, ev_text)
+        span_failures: list[str] = []
+        if sup_present and not sup_verified:
+            span_failures.append(f"supporting_span:{sup_err or 'invalid'}")
+        if con_present and not con_verified:
+            span_failures.append(f"contradicting_span:{con_err or 'invalid'}")
+
+        if span_failures:
+            det_fb = _deterministic_pair_assessment(
                 claim_id=claim_id,
                 claim_text=claim_text,
                 evidence_record=evidence_record,
@@ -510,6 +564,20 @@ class SemanticReasoningEngine:
                 model_name=self._model_name,
                 duration_ms=duration_ms,
             )
+            return det_fb.model_copy(
+                update={
+                    "supporting_span_present": sup_present,
+                    "supporting_span_verified": sup_verified,
+                    "contradicting_span_present": con_present,
+                    "contradicting_span_verified": con_verified,
+                    "span_validation_status": "failed",
+                    "span_validation_failure_reason": ",".join(span_failures),
+                    "span_verified": False,
+                }
+            )
+
+        any_span_present = sup_present or con_present
+        span_status: SpanValidationStatus = "verified" if any_span_present else "not_present"
 
         # Hard constraint rule: LLM can NEVER override a deterministic failure to `supported`
         hard_fail = det.relationship in {
@@ -524,20 +592,27 @@ class SemanticReasoningEngine:
             claim_id=claim_id,
             evidence_id=det.evidence_id,
             relationship=final_rel,
-            supporting_span=parsed.supporting_span if span_ok else "",
-            contradicting_span=parsed.contradicting_span if span_ok else "",
-            explanation=parsed.explanation[:300] or det.explanation,
+            supporting_span=parsed.supporting_span if sup_verified else "",
+            contradicting_span=parsed.contradicting_span if con_verified else "",
+            explanation=parsed.explanation[:_MAX_EXPLANATION_CHARS] or det.explanation,
             scope_compatible=parsed.scope_compatible and det.scope_compatible,
             temporal_compatible=parsed.temporal_compatible and det.temporal_compatible,
             quantitative_compatible=parsed.quantitative_compatible and det.quantitative_compatible,
             causal_compatible=parsed.causal_compatible and det.causal_compatible,
             confidence_band=parsed.confidence_band if not hard_fail else det.confidence_band,
             insufficient_context=parsed.insufficient_context,
-            span_verified=bool(span_to_check.strip() and span_ok),
+            span_verified=any_span_present,
+            supporting_span_present=sup_present,
+            supporting_span_verified=sup_verified,
+            contradicting_span_present=con_present,
+            contradicting_span_verified=con_verified,
+            span_validation_status=span_status,
+            span_validation_failure_reason=None,
             assessment_source="hybrid_llm_validated",
             fallback_reason="hard_constraint_enforced" if (hard_fail and parsed.relationship == "supported") else None,
             model_name=self._model_name,
             duration_ms=duration_ms,
+            cache_hit=False,
         )
         if self._max_cache_entries > 0 and len(self._cache) < self._max_cache_entries:
             self._cache[ck] = assessment
@@ -611,37 +686,140 @@ def evaluate_research_sufficiency(
     fresh_count: int = 0,
     temporal_intent: str = "evergreen",
     has_search_errors: bool = False,
+    unresolved_contradiction_groups: int = 0,
+    apparent_context_differences: int = 0,
+    provider_configured: bool = True,
+    search_exhausted: bool = False,
+    max_iterations_reached: bool = False,
+    semantic_status: str = "",
+    unverifiable_count: int = 0,
 ) -> dict[str, Any]:
-    """Deterministically evaluate whether collected evidence suffices to answer the research objective."""
+    """Deterministically evaluate whether collected evidence suffices to answer the research objective.
+
+    Decision precedence:
+    1. Provider unconfigured with zero supported/partial evidence -> `insufficient` (`can_continue=False`)
+    2. Unresolved contradictions with zero supported claims -> `contradictory`
+    3. Zero supported and zero partial claims -> `insufficient` (distinguishing search errors vs missing evidence)
+    4. Unresolved contradictions alongside supported/partial claims -> `partial`
+    5. Full corroboration, coverage, freshness, high confidence, no contradictions -> `sufficient`
+       (non-critical search errors are recorded in `contributing_factors`)
+    6. Supported claims with complete coverage and high/medium confidence -> `sufficient_with_limitations`
+    7. Otherwise -> `partial`
+    """
     coverage_ok = subquestions_count == 0 or gaps_count == 0
     freshness_ok = temporal_intent not in {"current", "recent"} or (stale_count == 0 or fresh_count > 0)
+    has_unresolved_contradiction = contradicted_count > 0 or unresolved_contradiction_groups > 0
+    can_continue = provider_configured and not search_exhausted and not max_iterations_reached
 
-    if supported_count == 0 and partial_count == 0:
+    contributing_factors: list[str] = []
+    blockers: list[str] = []
+    if has_search_errors:
+        contributing_factors.append("search_errors_observed")
+    if apparent_context_differences > 0:
+        contributing_factors.append("apparent_context_differences")
+    if stale_count > 0 and temporal_intent in {"current", "recent"}:
+        contributing_factors.append("stale_sources_present")
+    if independent_domains < 2 and supported_count > 0:
+        contributing_factors.append("limited_source_diversity")
+    if semantic_status in {"disabled", "unavailable", "completed_with_fallbacks", "partially_completed"}:
+        contributing_factors.append(f"semantic_{semantic_status}")
+    if unverifiable_count > 0:
+        contributing_factors.append("unverifiable_claims_present")
+
+    if not provider_configured and supported_count == 0 and partial_count == 0:
         status = "insufficient"
-        explanation = "No supported or partially supported claims are available."
-    elif contradicted_count > 0 and supported_count == 0:
+        primary_reason = "provider_unconfigured_no_evidence"
+        explanation = "No search provider is configured and no usable evidence was collected."
+        blockers.append("provider_unconfigured")
+        further_research_useful = True
+    elif has_unresolved_contradiction and supported_count == 0:
         status = "contradictory"
-        explanation = "Collected evidence conflicts without uncontested supported findings."
+        primary_reason = "contradicted_without_supported_findings"
+        explanation = "Collected evidence contains unresolved contradictions without uncontested supported findings."
+        blockers.append("unresolved_contradictions")
+        further_research_useful = True
+    elif supported_count == 0 and partial_count == 0:
+        status = "insufficient"
+        if has_search_errors:
+            primary_reason = "search_errors_no_evidence"
+            explanation = "No usable evidence could be collected because search execution encountered errors."
+            blockers.append("search_errors")
+        else:
+            primary_reason = "no_supported_or_partial_findings"
+            explanation = "No supported or partially supported claims are available."
+            blockers.append("missing_evidence")
+        further_research_useful = True
+    elif has_unresolved_contradiction:
+        status = "partial"
+        primary_reason = "unresolved_contradictions_with_partial_support"
+        explanation = "Some findings are supported, but unresolved contradictions remain."
+        blockers.append("unresolved_contradictions")
+        if not coverage_ok:
+            blockers.append("coverage_gaps")
+        further_research_useful = True
     elif (
         supported_count > 0
         and coverage_ok
         and independent_domains >= 2
         and confidence_level == "high"
-        and contradicted_count == 0
         and freshness_ok
     ):
         status = "sufficient"
-        explanation = "Core subquestions are covered by corroborated, fresh, verified evidence."
+        primary_reason = (
+            "sufficient_with_non_critical_search_error"
+            if has_search_errors
+            else "sufficient_corroborated_evidence"
+        )
+        explanation = (
+            "Core subquestions are covered by corroborated, fresh, verified evidence (non-critical search errors occurred)."
+            if has_search_errors
+            else "Core subquestions are covered by corroborated, fresh, verified evidence."
+        )
+        further_research_useful = False
     elif supported_count > 0 and coverage_ok and confidence_level in {"high", "medium"}:
         status = "sufficient_with_limitations"
-        explanation = "Core findings are supported, with disclosed scope/freshness/diversity limitations."
+        primary_reason = "sufficient_with_limitations"
+        explanation = "Core findings are supported, with disclosed scope, freshness, diversity, or search-error limitations."
+        if not provider_configured:
+            blockers.append("provider_unconfigured")
+        if not freshness_ok:
+            blockers.append("freshness_gap")
+        if has_search_errors:
+            blockers.append("partial_search_errors")
+        further_research_useful = bool(blockers)
     else:
         status = "partial"
-        explanation = "Some findings are supported, but coverage, corroboration, or freshness remains incomplete."
+        if not provider_configured:
+            primary_reason = "provider_unconfigured_partial_evidence"
+            blockers.append("provider_unconfigured")
+        elif max_iterations_reached and not coverage_ok:
+            primary_reason = "max_iterations_reached_with_gaps"
+            blockers.append("max_iterations_reached")
+            blockers.append("coverage_gaps")
+        elif search_exhausted and not coverage_ok:
+            primary_reason = "search_exhausted_with_gaps"
+            blockers.append("search_exhausted")
+            blockers.append("coverage_gaps")
+        elif has_search_errors:
+            primary_reason = "partial_evidence_with_search_errors"
+            blockers.append("search_errors")
+        else:
+            primary_reason = "incomplete_coverage_or_low_confidence"
+            if not coverage_ok:
+                blockers.append("coverage_gaps")
+            if not freshness_ok:
+                blockers.append("freshness_gap")
+        explanation = "Some findings are supported, but coverage, corroboration, freshness, or search completeness remains limited."
+        further_research_useful = True
 
     return {
         "status": status,
         "explanation": explanation,
+        "primary_reason": primary_reason,
+        "contributing_factors": contributing_factors,
+        "blockers": blockers,
+        "further_research_useful": further_research_useful,
+        "can_continue": can_continue,
         "factors": {
             "coverage_ok": coverage_ok,
             "freshness_ok": freshness_ok,
@@ -649,6 +827,13 @@ def evaluate_research_sufficiency(
             "supported_count": supported_count,
             "partial_count": partial_count,
             "contradicted_count": contradicted_count,
+            "unresolved_contradiction_groups": unresolved_contradiction_groups,
+            "apparent_context_differences": apparent_context_differences,
+            "unverifiable_count": unverifiable_count,
+            "provider_configured": provider_configured,
+            "search_exhausted": search_exhausted,
+            "max_iterations_reached": max_iterations_reached,
+            "semantic_status": semantic_status,
             "has_search_errors": has_search_errors,
         },
     }

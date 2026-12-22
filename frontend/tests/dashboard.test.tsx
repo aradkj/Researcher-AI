@@ -474,4 +474,116 @@ describe("ReportDetailPage (Wave 4.9)", () => {
       expect(screen.getByText("Legacy row without claim_id")).toBeInTheDocument();
     });
   });
+
+  it("renders completed semantic reasoning summary and span verification badges (Wave 5.0.1)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "rep-sem-1",
+          task_id: "task-sem",
+          title: "Semantic Report",
+          confidence_level: "high",
+          confidence_score: 0.9,
+          sources_count: 2,
+          findings_count: 1,
+          generated_at: "2026-12-22T12:00:00Z",
+          markdown_content: "Body",
+          markdown_path: null,
+          html_path: null,
+          json_path: null,
+          report_json: {
+            question_language: "en",
+            semantic_reasoning_summary: {
+              status: "completed",
+              llm_assessed_count: 1,
+              cache_hits: 0,
+              fallback_count: 0,
+              unverified_excerpt_skips: 0,
+              assessments: [
+                {
+                  claim_id: "fnd-1",
+                  evidence_id: "ev-1",
+                  relationship: "supported",
+                  assessment_source: "hybrid_llm_validated",
+                  supporting_span_present: true,
+                  supporting_span_verified: true,
+                  contradicting_span_present: false,
+                  contradicting_span_verified: false,
+                  explanation: "Verbatim span verified.",
+                },
+              ],
+            },
+          },
+        }),
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/reports/rep-sem-1"]}>
+        <Routes>
+          <Route path="/reports/:id" element={<ReportDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Semantic Reasoning")).toBeInTheDocument();
+      expect(screen.getByText("completed")).toBeInTheDocument();
+      expect(screen.getByText("Semantic Evidence Assessments")).toBeInTheDocument();
+      expect(screen.getByText("sup-span: verified")).toBeInTheDocument();
+      expect(screen.getByText("Verbatim span verified.")).toBeInTheDocument();
+    });
+  });
+
+  it("renders disabled semantic reasoning honestly without false success (Wave 5.0.1)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "rep-sem-dis",
+          task_id: "task-sem-dis",
+          title: "Semantic Disabled Report",
+          confidence_level: "medium",
+          confidence_score: 0.6,
+          sources_count: 1,
+          findings_count: 1,
+          generated_at: "2026-12-22T12:00:00Z",
+          markdown_content: "Body",
+          markdown_path: null,
+          html_path: null,
+          json_path: null,
+          report_json: {
+            question_language: "en",
+            semantic_reasoning_summary: {
+              status: "disabled",
+              llm_assessed_count: 0,
+              cache_hits: 0,
+              fallback_count: 0,
+              unverified_excerpt_skips: 0,
+              assessments: [],
+            },
+          },
+        }),
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/reports/rep-sem-dis"]}>
+        <Routes>
+          <Route path="/reports/:id" element={<ReportDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Semantic Reasoning")).toBeInTheDocument();
+      expect(screen.getByText("disabled")).toBeInTheDocument();
+      expect(screen.queryByText("Semantic Evidence Assessments")).not.toBeInTheDocument();
+    });
+  });
 });

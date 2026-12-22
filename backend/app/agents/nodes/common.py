@@ -103,6 +103,11 @@ class ResearchGraphDeps:
     fetch_semaphore: asyncio.Semaphore | None = None
     emit_event: EventCallback | None = None
     is_cancelled: CancelCheck | None = None
+    # Hybrid semantic reasoning (Wave 5.0.1)
+    semantic_engine: Any = None
+    semantic_reasoning_enabled: bool = False
+    semantic_reasoning_timeout_seconds: int = 30
+    semantic_reasoning_max_pairs: int = 12
 
 
 def utc_iso() -> str:

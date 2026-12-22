@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     ollama_request_timeout_seconds: int = Field(default=120, ge=5, le=600)
     ollama_num_ctx: int = Field(default=16384, ge=2048, le=131072)
 
+    # Optional bounded hybrid semantic reasoning (Wave 5.0.1)
+    semantic_reasoning_enabled: bool = False
+    semantic_reasoning_timeout_seconds: int = Field(default=30, ge=5, le=180)
+    semantic_reasoning_max_pairs: int = Field(default=12, ge=1, le=50)
+
     # Search providers
     search_provider: Literal["duckduckgo", "tavily", "brave", "none"] = "duckduckgo"
     search_timeout_seconds: int = Field(default=20, ge=3, le=120)

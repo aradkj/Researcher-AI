@@ -268,9 +268,9 @@ async def test_v5_llm_cannot_override_hard_constraint_36() -> None:
 @pytest.mark.parametrize(
     ("case_id", "err_val", "expected_reason"),
     [
-        ("37_invalid_json", "not valid json {{{", "llm_or_schema_error"),
+        ("37_invalid_json", "not valid json {{{", "invalid_json_or_schema"),
         ("38_timeout", RuntimeError("Ollama request timed out"), "timeout"),
-        ("39_unavailable", ConnectionError("Connection refused"), "llm_or_schema_error"),
+        ("39_unavailable", ConnectionError("Connection refused"), "connection_error"),
     ],
 )
 async def test_v5_llm_fallbacks_37_to_39(case_id: str, err_val: Any, expected_reason: str) -> None:
@@ -386,7 +386,8 @@ async def test_v5_full_graph_semantic_metadata_57_58_59() -> None:
     with patch("app.agents.graph.fetch_and_extract_source_metadata", side_effect=_fetch):
         out = await build_research_graph(deps_ok).ainvoke({"task_id": "v5-57", "raw_question": "Compare PostgreSQL 16 WAL durability", "model_name": "m", "max_iterations": 1, "max_searches": 2, "max_sources": 4})
     assert out["report_json"]["research_intent"]["comparison_required"] is True
-    assert out["report_json"]["semantic_reasoning_summary"]["pairs_assessed"] >= 1
+    assert out["report_json"]["semantic_reasoning_summary"]["status"] == "disabled"
+    assert out["report_json"]["semantic_reasoning_summary"]["llm_assessed_count"] == 0
     assert out["report_json"]["research_sufficiency"]["status"] in {"sufficient_with_limitations", "sufficient"}
 
     # 58: Contradictory sources build structured contradiction_groups

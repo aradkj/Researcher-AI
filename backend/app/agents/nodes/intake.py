@@ -13,14 +13,15 @@ def make_intake_node(deps: ResearchGraphDeps):
     async def intake_node(state: ResearchGraphState) -> dict[str, Any]:
         if should_abort(state, deps):
             return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
-        raw = normalize_whitespace(state.get("raw_question", ""))
-        if len(raw) < 5:
+        raw_verbatim = state.get("raw_question", "")
+        raw_norm = normalize_whitespace(raw_verbatim)
+        if len(raw_norm) < 5:
             return {
                 "status": "failed",
                 "error_message": "Research question is too short (minimum 5 characters).",
                 "current_stage": "intake",
             }
-        q_lang, q_lang_conf, _q_lang_method = detect_language(raw)
+        q_lang, q_lang_conf, _q_lang_method = detect_language(raw_norm)
         ev = await notify(
             deps,
             "intake",
@@ -30,11 +31,11 @@ def make_intake_node(deps: ResearchGraphDeps):
             {"question_language": q_lang, "question_language_confidence": q_lang_conf},
         )
         return {
-            "raw_question": raw,
-            "normalized_question": raw,
+            "raw_question": raw_verbatim,
+            "normalized_question": raw_norm,
             "question_language": q_lang,
             "question_language_confidence": q_lang_conf,
-            "title": state.get("title") or raw[:90],
+            "title": state.get("title") or raw_norm[:90],
             "current_stage": "intake",
             "progress": 5,
             "iteration": state.get("iteration", 0),
