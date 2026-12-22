@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.agents.multilingual import detect_language, summarize_source_languages
-from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort, stable_id, utc_iso
+from app.agents.nodes.common import (
+    ResearchGraphDeps,
+    notify,
+    sanitize_error_text,
+    should_abort,
+    stable_id,
+    utc_iso,
+)
 from app.agents.state import CollectedSource, ResearchGraphState
 from app.agents.tools.web_extractor import (
     SourceMetadata,
@@ -63,7 +71,7 @@ def _blocked_source_record(
         chunks_count=0,
         truncated=False,
         http_status=None,
-        error_reason=f"Security block: {reason}",
+        error_reason=f"Security block: {sanitize_error_text(reason)}",
         retrieved_at=utc_iso(),
     )
 
@@ -89,18 +97,26 @@ def make_source_collection_node(
                     except Exception:
                         seen_canonical.add(str(candidate_u))
         newly_added = 0
+        duplicate_sources_skipped = 0
+        skipped_budget_count = 0
+        blocked_count = 0
+        t0 = time.monotonic()
+        exec_diag: dict[str, Any] = dict(state.get("execution_diagnostics") or {})
 
-        for item in state.get("raw_search_results", []):
+        raw_items = list(state.get("raw_search_results", []))
+        for item in raw_items:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
             if len(existing_sources) >= max_sources:
-                break
+                skipped_budget_count += 1
+                continue
             url = str(item.get("url", "")).strip()
             if not url:
                 continue
             try:
                 canon_url = canonicalize_url(url)
             except Exception as exc:
+                blocked_count += 1
                 existing_sources.append(
                     _blocked_source_record(
                         item,
@@ -112,6 +128,7 @@ def make_source_collection_node(
                 )
                 continue
             if canon_url in seen_canonical:
+                duplicate_sources_skipped += 1
                 continue
             seen_canonical.add(canon_url)
 
@@ -119,6 +136,7 @@ def make_source_collection_node(
             try:
                 validate_external_url(url, resolve_dns=deps.resolve_dns_for_fetch)
             except Exception as exc:
+                blocked_count += 1
                 existing_sources.append(
                     _blocked_source_record(
                         item,
@@ -130,20 +148,30 @@ def make_source_collection_node(
                 )
                 continue
 
-            if deps.fetch_semaphore is not None:
-                async with deps.fetch_semaphore:
+            try:
+                if deps.fetch_semaphore is not None:
+                    async with deps.fetch_semaphore:
+                        meta = await fetcher(
+                            url,
+                            timeout_seconds=deps.fetch_timeout_seconds,
+                            max_bytes=deps.fetch_max_bytes,
+                            resolve_dns=deps.resolve_dns_for_fetch,
+                        )
+                else:
                     meta = await fetcher(
                         url,
                         timeout_seconds=deps.fetch_timeout_seconds,
                         max_bytes=deps.fetch_max_bytes,
                         resolve_dns=deps.resolve_dns_for_fetch,
                     )
-            else:
-                meta = await fetcher(
-                    url,
-                    timeout_seconds=deps.fetch_timeout_seconds,
-                    max_bytes=deps.fetch_max_bytes,
-                    resolve_dns=deps.resolve_dns_for_fetch,
+            except Exception as exc:
+                meta = SourceMetadata(
+                    extracted_text="",
+                    final_url=url,
+                    canonical_url=canon_url,
+                    http_status=None,
+                    content_type="",
+                    error_reason=sanitize_error_text(str(exc)),
                 )
             snippet = str(item.get("snippet", "")).strip()
             title = str(item.get("title", url))[:300]
@@ -208,6 +236,24 @@ def make_source_collection_node(
         lang_summary, only_en = summarize_source_languages([dict(s) for s in existing_sources])
         q_lang = str(state.get("question_language") or "unknown")
         english_only_for_fa = q_lang in {"fa", "mixed"} and only_en
+        fetched_count = sum(1 for s in existing_sources if s.get("status") == "fetched")
+        fetch_failed_count = sum(1 for s in existing_sources if s.get("status") == "fetch_failed")
+        empty_count = sum(1 for s in existing_sources if s.get("extraction_status") == "empty")
+        total_blocked = sum(1 for s in existing_sources if s.get("status") == "blocked")
+        sc_diag: dict[str, Any] = {
+            "total_sources": len(existing_sources),
+            "new_sources": newly_added,
+            "fetched_count": fetched_count,
+            "fetch_failed_count": fetch_failed_count,
+            "blocked_count": total_blocked,
+            "blocked_this_batch": blocked_count,
+            "empty_count": empty_count,
+            "duplicate_sources_skipped": duplicate_sources_skipped,
+            "skipped_budget_count": skipped_budget_count,
+            "total_duration_ms": round((time.monotonic() - t0) * 1000, 1),
+            "partial_acquisition": skipped_budget_count > 0 or fetch_failed_count > 0 or total_blocked > 0,
+        }
+        exec_diag["source_collection"] = sc_diag
 
         ev = await notify(
             deps,
@@ -218,14 +264,19 @@ def make_source_collection_node(
             {
                 "total_sources": len(existing_sources),
                 "new_sources": newly_added,
+                "blocked_count": total_blocked,
+                "fetch_failed_count": fetch_failed_count,
+                "skipped_budget_count": skipped_budget_count,
                 "source_language_summary": lang_summary,
                 "english_only_for_persian_question": english_only_for_fa,
+                "execution_diagnostics": sc_diag,
             },
         )
         return {
             "sources": existing_sources,
             "source_language_summary": lang_summary,
             "english_only_for_persian_question": english_only_for_fa,
+            "execution_diagnostics": exec_diag,
             "current_stage": "source_collection",
             "progress": 52,
             "stage_history": [*state.get("stage_history", []), "source_collection"],

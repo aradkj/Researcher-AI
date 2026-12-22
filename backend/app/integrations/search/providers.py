@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import abc
+import asyncio
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -17,12 +19,96 @@ from app.core.security import canonicalize_url, extract_domain, validate_externa
 logger = get_logger(__name__)
 
 
+def _parse_retry_after(header_val: str | None) -> float | None:
+    """Safely parse a numeric `Retry-After` header (seconds), capped at 60s."""
+    if not header_val:
+        return None
+    raw = str(header_val).strip()
+    try:
+        val = float(raw)
+        if val < 0:
+            return None
+        return min(60.0, val)
+    except ValueError:
+        return None
+
+
 class SearchAuthError(ExternalServiceError):
     """Permanent authentication or configuration error from a search provider."""
+
+    def __init__(self, message: str, *, http_status: int | None = None) -> None:
+        super().__init__(message, http_status=http_status, retryable=False, service="search")
 
 
 class SearchTransientError(ExternalServiceError):
     """Transient network, timeout, rate-limit, or 5xx error eligible for fallback."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message, http_status=http_status, retryable=True, service="search")
+        self.retry_after_seconds = retry_after_seconds
+
+
+@dataclass(slots=True)
+class ProviderCapabilities:
+    """Explicit, non-speculative capability metadata for a search provider."""
+
+    name: str
+    configured: bool
+    requires_api_key: bool
+    supports_persian: bool = True
+    max_results_hint: int = 20
+    timeout_seconds: int = 20
+    fallback_available: bool = False
+
+
+class ProviderRateLimiter:
+    """Bounded async per-provider concurrency and minimum-interval guard."""
+
+    def __init__(
+        self,
+        *,
+        max_concurrency: int = 2,
+        min_interval_seconds: float = 0.0,
+    ) -> None:
+        self._max_concurrency = max(1, max_concurrency)
+        self._min_interval_seconds = max(0.0, min_interval_seconds)
+        self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._last_call: dict[str, float] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _get_sem(self, provider: str) -> asyncio.Semaphore:
+        if provider not in self._semaphores:
+            self._semaphores[provider] = asyncio.Semaphore(self._max_concurrency)
+        return self._semaphores[provider]
+
+    def _get_lock(self, provider: str) -> asyncio.Lock:
+        if provider not in self._locks:
+            self._locks[provider] = asyncio.Lock()
+        return self._locks[provider]
+
+    async def acquire_slot(self, provider: str) -> asyncio.Semaphore:
+        sem = self._get_sem(provider)
+        await sem.acquire()
+        try:
+            if self._min_interval_seconds > 0:
+                async with self._get_lock(provider):
+                    now = time.monotonic()
+                    prev = self._last_call.get(provider)
+                    if prev is not None:
+                        wait = self._min_interval_seconds - (now - prev)
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                    self._last_call[provider] = time.monotonic()
+        except BaseException:
+            sem.release()
+            raise
+        return sem
 
 
 @dataclass(slots=True)
@@ -93,6 +179,15 @@ class SearchProvider(abc.ABC):
     async def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
         """Execute a web search and return normalized results."""
 
+    def capabilities(self) -> ProviderCapabilities:
+        """Return explicit capability metadata for this provider."""
+        return ProviderCapabilities(
+            name=self.name,
+            configured=self.is_configured(),
+            requires_api_key=self.requires_api_key,
+            timeout_seconds=int(getattr(self, "timeout_seconds", 20)),
+        )
+
 
 class UnconfiguredSearchProvider(SearchProvider):
     """Explicit placeholder when search is disabled or missing credentials."""
@@ -148,12 +243,20 @@ class TavilySearchProvider(SearchProvider):
             )
             if resp.status_code in {401, 403}:
                 raise SearchAuthError(
-                    f"Tavily authentication failed (HTTP {resp.status_code}). Check TAVILY_API_KEY."
+                    f"Tavily authentication failed (HTTP {resp.status_code}). Check TAVILY_API_KEY.",
+                    http_status=resp.status_code,
                 )
             if resp.status_code in {429, 500, 502, 503, 504}:
-                raise SearchTransientError(f"Tavily temporarily unavailable (HTTP {resp.status_code}).")
+                raise SearchTransientError(
+                    f"Tavily temporarily unavailable (HTTP {resp.status_code}).",
+                    http_status=resp.status_code,
+                    retry_after_seconds=_parse_retry_after(resp.headers.get("retry-after")),
+                )
             resp.raise_for_status()
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise SearchTransientError("Tavily returned invalid JSON.") from exc
             if not isinstance(data, dict) or not isinstance(data.get("results", []), list):
                 raise SearchTransientError("Tavily returned a malformed JSON response.")
             results: list[SearchResultItem] = []
@@ -230,12 +333,20 @@ class BraveSearchProvider(SearchProvider):
             )
             if resp.status_code in {401, 403}:
                 raise SearchAuthError(
-                    f"Brave authentication failed (HTTP {resp.status_code}). Check BRAVE_API_KEY."
+                    f"Brave authentication failed (HTTP {resp.status_code}). Check BRAVE_API_KEY.",
+                    http_status=resp.status_code,
                 )
             if resp.status_code in {429, 500, 502, 503, 504}:
-                raise SearchTransientError(f"Brave temporarily unavailable (HTTP {resp.status_code}).")
+                raise SearchTransientError(
+                    f"Brave temporarily unavailable (HTTP {resp.status_code}).",
+                    http_status=resp.status_code,
+                    retry_after_seconds=_parse_retry_after(resp.headers.get("retry-after")),
+                )
             resp.raise_for_status()
-            data = resp.json()
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise SearchTransientError("Brave returned invalid JSON.") from exc
             if not isinstance(data, dict) or not isinstance(data.get("web", {}), dict):
                 raise SearchTransientError("Brave returned a malformed JSON response.")
             web_results = (data.get("web") or {}).get("results") or []
@@ -429,7 +540,9 @@ class DuckDuckGoSearchProvider(SearchProvider):
             )
             if resp.status_code in {403, 429, 500, 502, 503, 504}:
                 raise SearchTransientError(
-                    f"DuckDuckGo search rate-limited or blocked (HTTP {resp.status_code})."
+                    f"DuckDuckGo search rate-limited or blocked (HTTP {resp.status_code}).",
+                    http_status=resp.status_code,
+                    retry_after_seconds=_parse_retry_after(resp.headers.get("retry-after")),
                 )
             resp.raise_for_status()
             html_text = decode_utf8_bytes(resp.content)
@@ -441,6 +554,12 @@ class DuckDuckGoSearchProvider(SearchProvider):
                         "https://lite.duckduckgo.com/lite/",
                         data={"q": compact},
                     )
+                    if retry.status_code in {403, 429, 500, 502, 503, 504}:
+                        raise SearchTransientError(
+                            f"DuckDuckGo compact retry rate-limited or blocked (HTTP {retry.status_code}).",
+                            http_status=retry.status_code,
+                            retry_after_seconds=_parse_retry_after(retry.headers.get("retry-after")),
+                        )
                     if retry.status_code == 200:
                         parsed = self._parse_lite_html(
                             decode_utf8_bytes(retry.content), max_results=max_results
@@ -449,9 +568,9 @@ class DuckDuckGoSearchProvider(SearchProvider):
         except (SearchAuthError, SearchTransientError):
             raise
         except httpx.TimeoutException as exc:
-            raise SearchTransientError(f"DuckDuckGo search timed out: {exc}") from exc
+            raise SearchTransientError(f"DuckDuckGo search timed out: {_sanitize_error_message(str(exc))}") from exc
         except httpx.HTTPError as exc:
-            raise SearchTransientError(f"DuckDuckGo search failed: {exc}") from exc
+            raise SearchTransientError(f"DuckDuckGo search failed: {_sanitize_error_message(str(exc))}") from exc
         finally:
             if owns:
                 await http.aclose()
@@ -552,8 +671,10 @@ class FallbackSearchProvider(SearchProvider):
     requires_api_key: bool = False
     fallback_on_empty: bool = False
     max_provider_attempts: int = 3
+    rate_limiter: ProviderRateLimiter | None = None
     last_errors: list[str] = field(default_factory=list)
     last_attempts: list[dict[str, str]] = field(default_factory=list)
+    last_attempt_durations_ms: list[dict[str, Any]] = field(default_factory=list)
     last_provider_used: str = ""
 
     def __post_init__(self) -> None:
@@ -563,9 +684,19 @@ class FallbackSearchProvider(SearchProvider):
     def is_configured(self) -> bool:
         return any(p.is_configured() for p in self.providers)
 
+    def capabilities(self) -> ProviderCapabilities:
+        configured_count = sum(1 for p in self.providers if p.is_configured())
+        return ProviderCapabilities(
+            name=self.name,
+            configured=configured_count > 0,
+            requires_api_key=False,
+            fallback_available=configured_count > 1,
+        )
+
     async def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
         self.last_errors = []
         self.last_attempts = []
+        self.last_attempt_durations_ms = []
         self.last_provider_used = ""
         auth_errors: list[str] = []
         transient_errors: list[str] = []
@@ -582,14 +713,21 @@ class FallbackSearchProvider(SearchProvider):
                 chain_incomplete = True
                 break
             attempts += 1
+            t0 = time.monotonic()
+            sem: asyncio.Semaphore | None = None
             try:
+                if self.rate_limiter is not None:
+                    sem = await self.rate_limiter.acquire_slot(provider.name)
                 results = await provider.search(query, max_results=max_results)
+                dur_ms = round((time.monotonic() - t0) * 1000, 1)
                 if results:
                     self.last_provider_used = provider.name
                     self.last_attempts.append({"provider": provider.name, "outcome": "ok"})
+                    self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "ok", "duration_ms": dur_ms})
                     return results
                 saw_empty_success = True
                 self.last_attempts.append({"provider": provider.name, "outcome": "empty"})
+                self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "empty", "duration_ms": dur_ms})
                 if not self.fallback_on_empty:
                     if transient_errors:
                         break
@@ -597,24 +735,31 @@ class FallbackSearchProvider(SearchProvider):
                 logger.info("search_provider_empty_fallback", provider=provider.name)
                 continue
             except SearchAuthError as exc:
-                msg = f"{provider.name}: {exc.message}"
+                dur_ms = round((time.monotonic() - t0) * 1000, 1)
+                msg = f"{provider.name}: {_sanitize_error_message(exc.message)}"
                 self.last_errors.append(msg)
                 auth_errors.append(msg)
                 self.last_attempts.append({"provider": provider.name, "outcome": "auth_error"})
-                logger.warning("search_provider_auth_error", provider=provider.name, error=exc.message)
+                self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "auth_error", "duration_ms": dur_ms})
+                logger.warning("search_provider_auth_error", provider=provider.name, error=msg)
                 # Permanent auth errors are NOT silently hidden — fail immediately
-                raise SearchAuthError(msg) from exc
+                raise SearchAuthError(msg, http_status=exc.http_status) from exc
             except SearchTransientError as exc:
-                msg = f"{provider.name}: {exc.message}"
+                dur_ms = round((time.monotonic() - t0) * 1000, 1)
+                msg = f"{provider.name}: {_sanitize_error_message(exc.message)}"
                 self.last_errors.append(msg)
                 transient_errors.append(msg)
                 self.last_attempts.append({"provider": provider.name, "outcome": "transient_error"})
+                self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "transient_error", "duration_ms": dur_ms})
                 logger.warning(
                     "search_provider_transient_fallback",
                     provider=provider.name,
-                    error=exc.message,
+                    error=msg,
                 )
                 continue
+            finally:
+                if sem is not None:
+                    sem.release()
 
         if auth_errors:
             raise SearchAuthError("; ".join(auth_errors))

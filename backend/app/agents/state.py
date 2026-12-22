@@ -190,6 +190,7 @@ class ResearchGraphState(TypedDict, total=False):
     semantic_reasoning_summary: dict[str, Any]
     contradiction_groups: list[dict[str, Any]]
     research_sufficiency: dict[str, Any]
+    execution_diagnostics: dict[str, Any]
     report_title: str
     report_markdown: str
     report_html: str

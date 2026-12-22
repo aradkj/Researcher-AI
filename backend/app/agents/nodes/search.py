@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 from typing import Any
 
 from app.agents.multilingual import classify_query_origin, detect_language, normalize_query_text
@@ -47,8 +48,11 @@ def make_search_node(deps: ResearchGraphDeps):
         searches_done = int(state.get("searches_executed", 0))
         remaining = max(0, max_searches - searches_done)
         batch = pending[:remaining]
+        skipped_queries = pending[remaining:]
         raw_results = list(state.get("raw_search_results", []))
         errors = list(state.get("search_errors", []))
+        exec_diag: dict[str, Any] = dict(state.get("execution_diagnostics") or {})
+        batch_t0 = time.monotonic()
 
         if not deps.search_provider.is_configured():
             reason = getattr(deps.search_provider, "reason", "") or ""
@@ -108,6 +112,7 @@ def make_search_node(deps: ResearchGraphDeps):
             outcome = "empty"
             actual_provider = ""
             provider_attempts: list[dict[str, str]] = []
+            q_t0 = time.monotonic()
             try:
                 hits = await deps.search_provider.search(query, max_results=deps.search_max_results)
                 raw_attempts = getattr(deps.search_provider, "last_attempts", None)
@@ -194,6 +199,7 @@ def make_search_node(deps: ResearchGraphDeps):
                         if isinstance(a, dict)
                     ]
             executed.append(query)
+            q_dur_ms = round((time.monotonic() - q_t0) * 1000, 1)
             if q_key not in executed_meta_keys:
                 executed_meta_keys.add(q_key)
                 meta_provider = actual_provider if outcome == "ok" else configured_provider
@@ -206,6 +212,7 @@ def make_search_node(deps: ResearchGraphDeps):
                     "configured_provider": configured_provider,
                     "actual_provider": actual_provider,
                     "outcome": outcome,
+                    "duration_ms": q_dur_ms,
                 }
                 if provider_attempts:
                     meta_entry["provider_attempts"] = provider_attempts
@@ -215,7 +222,36 @@ def make_search_node(deps: ResearchGraphDeps):
         unique_reg_domains = {
             str(r.get("registrable_domain") or "") for r in raw_results if r.get("registrable_domain")
         }
+        ok_queries_count = sum(1 for m in executed_meta if m.get("outcome") == "ok")
         empty_queries_count = sum(1 for m in executed_meta if m.get("outcome") == "empty")
+        failed_queries_count = sum(1 for m in executed_meta if m.get("outcome") == "error")
+        fallback_used_count = sum(
+            1
+            for m in executed_meta
+            if m.get("outcome") == "ok"
+            and m.get("actual_provider")
+            and m.get("configured_provider")
+            and m.get("actual_provider") != m.get("configured_provider")
+        )
+        search_diag: dict[str, Any] = {
+            "planned_count": len(initial_planned_keys),
+            "executed_count": len(executed_meta),
+            "ok_count": ok_queries_count,
+            "empty_count": empty_queries_count,
+            "failed_count": failed_queries_count,
+            "skipped_count": len(skipped_queries),
+            "skipped_queries": skipped_queries,
+            "duplicate_hits_skipped": duplicate_hits_skipped,
+            "unique_canonical_urls": len(raw_by_canon),
+            "unique_registrable_domains": len(unique_reg_domains),
+            "fallback_used_count": fallback_used_count,
+            "configured_provider": configured_provider,
+            "actual_providers": sorted(batch_actual_providers),
+            "total_duration_ms": round((time.monotonic() - batch_t0) * 1000, 1),
+            "coverage_complete": len(skipped_queries) == 0 and failed_queries_count == 0,
+            "partial_execution": len(skipped_queries) > 0 or (ok_queries_count > 0 and failed_queries_count > 0),
+        }
+        exec_diag["search"] = search_diag
         actual_providers_sorted = sorted(batch_actual_providers)
         provider_label = (
             ", ".join(actual_providers_sorted) if actual_providers_sorted else configured_provider
@@ -235,8 +271,10 @@ def make_search_node(deps: ResearchGraphDeps):
                 "unique_canonical_urls": len(raw_by_canon),
                 "unique_registrable_domains": len(unique_reg_domains),
                 "empty_queries_count": empty_queries_count,
+                "skipped_count": len(skipped_queries),
                 "errors_count": len(errors),
                 "query_metadata": executed_meta[-len(batch) :] if batch else [],
+                "execution_diagnostics": search_diag,
             },
         )
         return {
@@ -248,6 +286,7 @@ def make_search_node(deps: ResearchGraphDeps):
             "pending_query_metadata": [],
             "raw_search_results": raw_results,
             "search_errors": errors,
+            "execution_diagnostics": exec_diag,
             "current_stage": "search",
             "progress": 40,
             "stage_history": [*state.get("stage_history", []), "search"],
