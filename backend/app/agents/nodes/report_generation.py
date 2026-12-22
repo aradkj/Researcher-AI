@@ -81,6 +81,10 @@ def make_report_generation_node(deps: ResearchGraphDeps):
             synthesis_validation=dict(state.get("synthesis_validation") or {}),
             source_independence_summary=dict(state.get("source_independence_summary") or {}),
             freshness_summary=dict(state.get("freshness_summary") or {}),
+            research_intent=dict(state.get("research_intent") or {}),
+            semantic_reasoning_summary=dict(state.get("semantic_reasoning_summary") or {}),
+            contradiction_groups=list(state.get("contradiction_groups") or []),
+            research_sufficiency=dict(state.get("research_sufficiency") or {}),
             quote_metrics={
                 "verbatim_exact_quotes_count": int(state.get("verbatim_exact_quotes_count", 0)),
                 "normalized_quotes_count": int(state.get("normalized_quotes_count", 0)),

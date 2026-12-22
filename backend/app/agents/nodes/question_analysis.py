@@ -13,6 +13,7 @@ from app.agents.nodes.common import (
     should_abort,
 )
 from app.agents.prompts.templates import build_question_analysis_prompt
+from app.agents.semantic_reasoning import extract_research_intent
 from app.agents.state import ResearchGraphState
 
 
@@ -39,13 +40,23 @@ def make_question_analysis_node(deps: ResearchGraphDeps):
                 limitations.append(w)
         objective = normalize_whitespace(str(data.get("objective") or f"Investigate: {normalized}"))
         key_concepts = [str(c).strip() for c in data.get("key_concepts", []) if str(c).strip()][:8]
+        intent = extract_research_intent(
+            state["raw_question"],
+            objective=objective,
+            question_language=str(state.get("question_language") or "unknown"),
+        )
         ev = await notify(
             deps,
             "question_analysis",
             "warning" if norm_warnings else "info",
             f"Decomposed question into {len(subquestions)} subquestions.",
             15,
-            {"subquestions": subquestions, "normalization_warnings": norm_warnings},
+            {
+                "subquestions": subquestions,
+                "normalization_warnings": norm_warnings,
+                "needs_clarification": intent.needs_clarification,
+                "temporal_scope": intent.temporal_scope,
+            },
         )
         return {
             "title": title[:200],
@@ -53,6 +64,7 @@ def make_question_analysis_node(deps: ResearchGraphDeps):
             "objective": objective,
             "key_concepts": key_concepts,
             "subquestions": subquestions,
+            "research_intent": intent.model_dump(),
             "limitations": limitations,
             "current_stage": "question_analysis",
             "progress": 15,

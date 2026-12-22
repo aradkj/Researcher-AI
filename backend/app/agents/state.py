@@ -186,6 +186,10 @@ class ResearchGraphState(TypedDict, total=False):
     synthesis_validation: dict[str, Any]
     source_independence_summary: dict[str, Any]
     freshness_summary: dict[str, Any]
+    research_intent: dict[str, Any]
+    semantic_reasoning_summary: dict[str, Any]
+    contradiction_groups: list[dict[str, Any]]
+    research_sufficiency: dict[str, Any]
     report_title: str
     report_markdown: str
     report_html: str

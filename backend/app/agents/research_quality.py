@@ -108,7 +108,7 @@ _PERSIAN_ENTITY_ALIASES: dict[str, str] = {
 
 NUMBER_UNIT_RE = re.compile(
     r"(?P<prefix>\$|€|£)?\s*(?P<val>\d+(?:,\d{3})*(?:\.\d+)?)\s*"
-    r"(?P<unit>%|percent|pct|ms|sec|secs|seconds?|s|min|mins|minutes?|hours?|h|days?|years?|yr|gb|tb|mb|kb|bytes?|x|times|€|eur|usd|gbp|\$)?(?![A-Za-z0-9_])",
+    r"(?P<unit>%|percent|pct|ms|sec|secs|seconds?|s|min|mins|minutes?|hours?|h|days?|years?|yr|gb|tb|mb|kb|bytes?|x|times|€|eur|usd|gbp|\$|درصد|ثانیه|دقیقه|ساعت|روز|سال|گیگابایت|مگابایت|کیلوبایت)?(?![A-Za-z0-9_\u0620-\u06D5])",
     re.IGNORECASE,
 )
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
@@ -298,7 +298,7 @@ def has_negation(text: str) -> bool:
     norm = _norm_for_match(text)
     tokens = set(re.findall(r"[^\W_']+", norm, flags=re.UNICODE))
     raw_fa = (text or "").replace("ي", "ی").replace("ك", "ک")
-    fa_tokens = set(re.findall(r"[\u0600-\u06FF\u200c]+", raw_fa))
+    fa_tokens = set(re.findall(r"[\u0621-\u065F\u066E-\u06D5\u200c]+", raw_fa))
     fa_joined = {t.replace("\u200c", "") for t in fa_tokens}
     return any(t in NEGATION_WORDS for t in (tokens | fa_tokens | fa_joined))
 
@@ -401,7 +401,7 @@ def extract_numbers_and_units(text: str) -> list[tuple[str, str]]:
         unit = (m.group("unit") or "").lower()
         if not unit and prefix:
             unit = prefix
-        if unit in {"percent", "pct"}:
+        if unit in {"percent", "pct", "درصد"}:
             unit = "%"
         elif unit in {"$", "usd"}:
             unit = "usd"
@@ -409,16 +409,22 @@ def extract_numbers_and_units(text: str) -> list[tuple[str, str]]:
             unit = "eur"
         elif unit in {"£", "gbp"}:
             unit = "gbp"
-        elif unit in {"second", "seconds", "sec", "secs"}:
+        elif unit in {"second", "seconds", "sec", "secs", "ثانیه"}:
             unit = "s"
-        elif unit in {"minute", "minutes", "min", "mins"}:
+        elif unit in {"minute", "minutes", "min", "mins", "دقیقه"}:
             unit = "min"
-        elif unit in {"hour", "hours"}:
+        elif unit in {"hour", "hours", "ساعت"}:
             unit = "h"
-        elif unit in {"day", "days"}:
+        elif unit in {"day", "days", "روز"}:
             unit = "d"
-        elif unit in {"year", "years"}:
+        elif unit in {"year", "years", "سال"}:
             unit = "yr"
+        elif unit == "گیگابایت":
+            unit = "gb"
+        elif unit == "مگابایت":
+            unit = "mb"
+        elif unit == "کیلوبایت":
+            unit = "kb"
         elif unit in {"byte", "bytes"}:
             unit = "bytes"
         elif unit == "times":

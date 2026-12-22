@@ -64,6 +64,7 @@ export function ReportDetailPage() {
   const stopReason = String(reportJson.stop_reason ?? "");
   const researchOutcome = String(reportJson.research_outcome ?? "");
   const freshness = (reportJson.freshness_summary as Record<string, unknown> | undefined) ?? undefined;
+  const sufficiency = (reportJson.research_sufficiency as Record<string, unknown> | undefined) ?? undefined;
   const synthVal = (reportJson.synthesis_validation as Record<string, unknown> | undefined) ?? undefined;
   const synthWarnings = Array.isArray(synthVal?.warnings) ? (synthVal.warnings as string[]) : [];
   const synthCounts = (synthVal?.status_counts as Record<string, number> | undefined) ?? undefined;
@@ -133,6 +134,12 @@ export function ReportDetailPage() {
               Intent: {String(freshness.temporal_intent ?? "evergreen")} | Fresh:{" "}
               {String(freshness.fresh_count ?? 0)} | Stale: {String(freshness.stale_count ?? 0)} | Unknown:{" "}
               {String(freshness.unknown_count ?? 0)}
+            </Descriptions.Item>
+          )}
+          {sufficiency && Boolean(sufficiency.status) && (
+            <Descriptions.Item label="Research Sufficiency" span={3}>
+              <StatusTag status={String(sufficiency.status)} />{" "}
+              <span>{String(sufficiency.explanation ?? "")}</span>
             </Descriptions.Item>
           )}
         </Descriptions>

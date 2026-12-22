@@ -6,6 +6,7 @@ from typing import Any
 
 from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort, stable_id
 from app.agents.research_quality import verify_claim_against_evidence
+from app.agents.semantic_reasoning import build_contradiction_groups
 from app.agents.state import ExtractedFinding, ResearchGraphState
 
 
@@ -76,10 +77,20 @@ def make_claim_verification_node(deps: ResearchGraphDeps):
             68,
             counts,
         )
+        contradiction_groups = build_contradiction_groups([dict(f) for f in findings])
+        semantic_summary = {
+            "mode": "deterministic_hybrid_ready",
+            "pairs_assessed": len(findings),
+            "llm_assessed_count": 0,
+            "fallback_count": 0,
+            "contradiction_groups_count": len(contradiction_groups),
+        }
         return {
             "findings": findings,
             "verification_results": results_dump,
             "contradictions": contradictions,
+            "contradiction_groups": contradiction_groups,
+            "semantic_reasoning_summary": semantic_summary,
             "current_stage": "claim_verification",
             "progress": 68,
             "stage_history": [*state.get("stage_history", []), "claim_verification"],

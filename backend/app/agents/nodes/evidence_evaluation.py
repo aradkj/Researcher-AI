@@ -18,6 +18,7 @@ from app.agents.research_quality import (
     detect_temporal_intent,
     evaluate_source_freshness,
 )
+from app.agents.semantic_reasoning import evaluate_research_sufficiency
 from app.agents.state import ResearchGraphState
 
 _MAX_EVALUATED_FINDINGS = 25
@@ -188,6 +189,19 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             if len(follow_up) >= 3:
                 break
         needs_more = bool(data.get("needs_more_research", False)) or (bool(gaps) and len(findings) < 3)
+        sufficiency = evaluate_research_sufficiency(
+            subquestions_count=len(subquestions),
+            gaps_count=len(gaps),
+            supported_count=breakdown.supported_claims,
+            partial_count=breakdown.partial_claims,
+            contradicted_count=breakdown.contradicted_claims,
+            independent_domains=breakdown.independent_domains,
+            confidence_level=breakdown.level,
+            stale_count=int(freshness_summary["stale_count"]),
+            fresh_count=int(freshness_summary["fresh_count"]),
+            temporal_intent=temporal_intent,
+            has_search_errors=bool(state.get("search_errors")),
+        )
 
         ev = await notify(
             deps,
@@ -210,6 +224,7 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             "confidence_breakdown": breakdown.model_dump(),
             "freshness_summary": freshness_summary,
             "source_independence_summary": source_independence_summary,
+            "research_sufficiency": sufficiency,
             "truncation_metrics": truncation_metrics,
             "pending_queries": follow_up,
             "pending_query_metadata": follow_up_meta,

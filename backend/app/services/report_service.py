@@ -116,6 +116,10 @@ def build_structured_report(
     synthesis_validation: dict[str, Any] | None = None,
     source_independence_summary: dict[str, Any] | None = None,
     freshness_summary: dict[str, Any] | None = None,
+    research_intent: dict[str, Any] | None = None,
+    semantic_reasoning_summary: dict[str, Any] | None = None,
+    contradiction_groups: list[dict[str, Any]] | None = None,
+    research_sufficiency: dict[str, Any] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """Build Markdown, safe HTML, and structured JSON report artifacts."""
     generated_at = datetime.now(UTC).isoformat()
@@ -195,6 +199,10 @@ def build_structured_report(
         "synthesis_validation": dict(synthesis_validation or {}),
         "source_independence_summary": dict(source_independence_summary or {}),
         "freshness_summary": dict(freshness_summary or {}),
+        "research_intent": dict(research_intent or {}),
+        "semantic_reasoning_summary": dict(semantic_reasoning_summary or {}),
+        "contradiction_groups": list(contradiction_groups or []),
+        "research_sufficiency": dict(research_sufficiency or {}),
         "findings": findings,
         "findings_partition": {
             "established": established_findings,
