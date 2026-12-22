@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.agents.multilingual import normalize_query_text
 from app.agents.prompts.templates import wrap_untrusted_text
@@ -37,14 +39,55 @@ from app.agents.research_quality import (
     has_negation,
     normalize_digits,
 )
+from app.core.exceptions import (
+    OllamaConnectionError,
+    OllamaEmptyResponseError,
+    OllamaHTTPError,
+    OllamaInvalidResponseError,
+    OllamaTimeoutError,
+)
 from app.core.logging import get_logger
 from app.integrations.ollama.client import OllamaClient, extract_json_object
 
 logger = get_logger(__name__)
 
-_POLICY_VERSION = "wave5.0.1_v1"
+_POLICY_VERSION = "wave5.0.3_v1"
 _MAX_EXPLANATION_CHARS = 300
 _MAX_LLM_RESPONSE_CHARS = 8_000
+
+
+def classify_semantic_exception(exc: BaseException) -> tuple[str, bool]:
+    """Map an exception into `(fallback_reason, retryable)` using typed contracts first."""
+    if isinstance(exc, OllamaConnectionError):
+        return "connection_error", True
+    if isinstance(exc, OllamaTimeoutError):
+        t = exc.timeout_type if exc.timeout_type in {"connect", "read", "write", "pool"} else "read"
+        return f"{t}_timeout", True
+    if isinstance(exc, OllamaHTTPError):
+        if exc.http_status is not None and exc.http_status >= 500:
+            return "http_server_error", True
+        return "http_client_error", bool(exc.retryable)
+    if isinstance(exc, OllamaEmptyResponseError):
+        return "empty_response", False
+    if isinstance(exc, OllamaInvalidResponseError):
+        return "invalid_json", False
+    if isinstance(exc, ValidationError):
+        return "invalid_schema", False
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return "invalid_json", False
+    if isinstance(exc, httpx.ConnectTimeout):
+        return "connect_timeout", True
+    if isinstance(exc, httpx.ReadTimeout):
+        return "read_timeout", True
+    if isinstance(exc, httpx.WriteTimeout):
+        return "write_timeout", True
+    if isinstance(exc, httpx.PoolTimeout):
+        return "pool_timeout", True
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+        return "read_timeout", True
+    if isinstance(exc, (ConnectionError, OSError, httpx.ConnectError, httpx.NetworkError)):
+        return "connection_error", True
+    return "unexpected_provider_error", False
 
 SemanticRelationship = Literal[
     "supported",
@@ -453,12 +496,18 @@ class SemanticReasoningEngine:
         timeout_seconds: int = 20,
         max_cache_entries: int = 128,
         max_concurrency: int = 1,
+        max_retries: int = 0,
+        retry_backoff_seconds: float = 0.0,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self._ollama = ollama
         self._model_name = model_name
         self._timeout_seconds = max(1, timeout_seconds)
         self._max_cache_entries = max(0, max_cache_entries)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
+        self._max_retries = max(0, min(3, max_retries))
+        self._retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+        self._sleep_fn = sleep_fn or asyncio.sleep
         self._cache: dict[str, SemanticAssessment] = {}
 
     def _cache_key(self, claim_text: str, ev_text: str, claim_lang: str, ev_lang: str) -> str:
@@ -501,47 +550,58 @@ class SemanticReasoningEngine:
             evidence_language=ev_lang,
         )
         t0 = time.monotonic()
-        try:
-            async with self._semaphore:
-                res = await self._ollama.chat(
-                    self._model_name,
-                    [
-                        {
-                            "role": "system",
-                            "content": "You are a strict evidence-entailment verifier. Return ONLY valid JSON.",
-                        },
-                        {"role": "user", "content": prompt},
-                    ],
-                    temperature=0.0,
-                    json_mode=True,
-                    timeout_seconds=self._timeout_seconds,
+        last_reason = "unexpected_provider_error"
+        parsed: _LLMAssessmentOutput | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                async with self._semaphore:
+                    res = await self._ollama.chat(
+                        self._model_name,
+                        [
+                            {
+                                "role": "system",
+                                "content": "You are a strict evidence-entailment verifier. Return ONLY valid JSON.",
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        temperature=0.0,
+                        json_mode=True,
+                        timeout_seconds=self._timeout_seconds,
+                    )
+                raw_content = str(getattr(res, "content", "") or "")
+                if not raw_content.strip():
+                    raise OllamaEmptyResponseError("Semantic assessment returned empty content.")
+                if len(raw_content) > _MAX_LLM_RESPONSE_CHARS:
+                    raise ValueError("LLM semantic assessment response exceeded size limit.")
+                parsed = _LLMAssessmentOutput.model_validate(extract_json_object(raw_content))
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                reason, retryable = classify_semantic_exception(exc)
+                last_reason = reason
+                if retryable and attempt < self._max_retries:
+                    if self._retry_backoff_seconds > 0:
+                        await self._sleep_fn(self._retry_backoff_seconds * (attempt + 1))
+                    continue
+                duration_ms = round((time.monotonic() - t0) * 1000, 1)
+                logger.warning("semantic_assessment_fallback", reason=reason, duration_ms=duration_ms, attempt=attempt + 1)
+                return _deterministic_pair_assessment(
+                    claim_id=claim_id,
+                    claim_text=claim_text,
+                    evidence_record=evidence_record,
+                    fallback_reason=reason,
+                    model_name=self._model_name,
+                    duration_ms=duration_ms,
                 )
-            duration_ms = round((time.monotonic() - t0) * 1000, 1)
-            raw_content = str(getattr(res, "content", "") or "")
-            if len(raw_content) > _MAX_LLM_RESPONSE_CHARS:
-                raise ValueError("LLM semantic assessment response exceeded size limit.")
-            parsed = _LLMAssessmentOutput.model_validate(extract_json_object(raw_content))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            duration_ms = round((time.monotonic() - t0) * 1000, 1)
-            err_l = str(exc).lower()
-            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
-                k in err_l for k in ("timeout", "timed out")
-            ):
-                reason = "timeout"
-            elif isinstance(exc, (ConnectionError, OSError)) or any(
-                k in err_l for k in ("connection refused", "connection reset", "unreachable", "failed to connect")
-            ):
-                reason = "connection_error"
-            else:
-                reason = "invalid_json_or_schema"
-            logger.warning("semantic_assessment_fallback", reason=reason, duration_ms=duration_ms)
+
+        duration_ms = round((time.monotonic() - t0) * 1000, 1)
+        if parsed is None:
             return _deterministic_pair_assessment(
                 claim_id=claim_id,
                 claim_text=claim_text,
                 evidence_record=evidence_record,
-                fallback_reason=reason,
+                fallback_reason=last_reason,
                 model_name=self._model_name,
                 duration_ms=duration_ms,
             )

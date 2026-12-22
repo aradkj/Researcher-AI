@@ -669,4 +669,61 @@ describe("ReportDetailPage (Wave 4.9)", () => {
       expect(screen.getByText("120.5 ms")).toBeInTheDocument();
     });
   });
+
+  it("renders distinct safe failure taxonomy tags without raw exceptions (Wave 5.0.3)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: "rep-err-tax",
+          task_id: "task-err-tax",
+          title: "Transport Error Taxonomy Report",
+          confidence_level: "low",
+          confidence_score: 0.3,
+          sources_count: 2,
+          findings_count: 1,
+          generated_at: "2026-12-22T13:30:00Z",
+          markdown_content: "Body",
+          markdown_path: null,
+          html_path: null,
+          json_path: null,
+          report_json: {
+            question_language: "en",
+            semantic_reasoning_summary: {
+              status: "completed_with_fallbacks",
+              readiness: "ready",
+              pairs_assessed: 5,
+              llm_assessed_count: 1,
+              cache_hits: 0,
+              fallback_count: 4,
+              connection_failures: 1,
+              timeout_failures: 1,
+              http_client_failures: 1,
+              http_server_failures: 0,
+              invalid_response_failures: 1,
+              unverified_excerpt_skips: 0,
+              assessments: [],
+            },
+          },
+        }),
+      }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={["/reports/rep-err-tax"]}>
+        <Routes>
+          <Route path="/reports/:id" element={<ReportDetailPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Connection failures: 1")).toBeInTheDocument();
+      expect(screen.getByText("Timeouts: 1")).toBeInTheDocument();
+      expect(screen.getByText("HTTP 4xx: 1")).toBeInTheDocument();
+      expect(screen.getByText("Invalid output: 1")).toBeInTheDocument();
+    });
+  });
 });

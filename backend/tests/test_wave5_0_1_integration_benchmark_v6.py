@@ -581,7 +581,7 @@ async def test_v6_security_extra_id_rejected_47() -> None:
     assert res.claim_id == "c1"
     assert res.evidence_id == "e1"
     assert res.assessment_source == "deterministic_fallback"
-    assert res.fallback_reason == "invalid_json_or_schema"
+    assert res.fallback_reason == "invalid_schema"
 
 
 @pytest.mark.asyncio
@@ -591,7 +591,7 @@ async def test_v6_security_oversized_response_rejected_48() -> None:
     ev = {"evidence_id": "e1", "exact_excerpt": "PostgreSQL 16 uses WAL.", "excerpt_verified": True}
     res = await engine.assess_pair(claim_id="c1", claim_text="Uses WAL.", evidence_record=ev, use_llm=True)
     assert res.assessment_source == "deterministic_fallback"
-    assert res.fallback_reason == "invalid_json_or_schema"
+    assert res.fallback_reason == "invalid_json"
 
 
 @pytest.mark.asyncio

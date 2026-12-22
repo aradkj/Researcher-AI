@@ -268,8 +268,8 @@ async def test_v5_llm_cannot_override_hard_constraint_36() -> None:
 @pytest.mark.parametrize(
     ("case_id", "err_val", "expected_reason"),
     [
-        ("37_invalid_json", "not valid json {{{", "invalid_json_or_schema"),
-        ("38_timeout", RuntimeError("Ollama request timed out"), "timeout"),
+        ("37_invalid_json", "not valid json {{{", "invalid_json"),
+        ("38_timeout", RuntimeError("Ollama request timed out"), "unexpected_provider_error"),
         ("39_unavailable", ConnectionError("Connection refused"), "connection_error"),
     ],
 )

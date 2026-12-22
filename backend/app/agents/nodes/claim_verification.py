@@ -112,8 +112,12 @@ def _derive_semantic_status(
     fallback_count: int,
     timeout_failures: int,
     connection_failures: int,
+    connect_timeout_failures: int,
+    http_client_failures: int,
+    http_server_failures: int,
     invalid_response_failures: int,
     span_validation_failures: int,
+    unexpected_provider_failures: int,
     llm_attempted_count: int,
 ) -> str:
     if not enabled:
@@ -124,9 +128,18 @@ def _derive_semantic_status(
         return "not_needed"
     total_validated = llm_assessed_count + cache_hits
     if total_validated == 0 and fallback_count > 0:
-        if connection_failures > 0 and connection_failures == fallback_count:
+        unavail_count = connection_failures + connect_timeout_failures
+        if unavail_count > 0 and unavail_count == fallback_count:
             return "unavailable"
-        if (timeout_failures + connection_failures + invalid_response_failures + span_validation_failures) == fallback_count:
+        if (
+            timeout_failures
+            + connection_failures
+            + http_client_failures
+            + http_server_failures
+            + invalid_response_failures
+            + span_validation_failures
+            + unexpected_provider_failures
+        ) == fallback_count:
             return "failed"
         return "completed_with_fallbacks"
     if total_validated > 0 and fallback_count > 0:
@@ -170,9 +183,16 @@ def _empty_summary(
         "cache_misses": 0,
         "fallback_count": 0,
         "timeout_failures": 0,
+        "connect_timeout_failures": 0,
+        "read_timeout_failures": 0,
+        "write_timeout_failures": 0,
+        "pool_timeout_failures": 0,
         "connection_failures": 0,
+        "http_client_failures": 0,
+        "http_server_failures": 0,
         "invalid_response_failures": 0,
         "span_validation_failures": 0,
+        "unexpected_provider_failures": 0,
         "hard_constraint_enforced_count": 0,
         "unresolved_count": 0,
         "contradiction_groups_count": 0,
@@ -279,9 +299,16 @@ def make_claim_verification_node(deps: ResearchGraphDeps):
         cache_misses = 0
         fallback_count = 0
         timeout_failures = 0
+        connect_timeout_failures = 0
+        read_timeout_failures = 0
+        write_timeout_failures = 0
+        pool_timeout_failures = 0
         connection_failures = 0
+        http_client_failures = 0
+        http_server_failures = 0
         invalid_response_failures = 0
         span_validation_failures = 0
+        unexpected_provider_failures = 0
         hard_constraint_enforced_count = 0
         unresolved_count = 0
         stored_assessments: list[dict[str, Any]] = []
@@ -320,14 +347,33 @@ def make_claim_verification_node(deps: ResearchGraphDeps):
                 cache_misses += 1
                 fallback_count += 1
                 fr = assessment.fallback_reason or ""
-                if fr == "timeout":
+                if fr == "connect_timeout":
                     timeout_failures += 1
+                    connect_timeout_failures += 1
+                elif fr == "read_timeout":
+                    timeout_failures += 1
+                    read_timeout_failures += 1
+                elif fr == "write_timeout":
+                    timeout_failures += 1
+                    write_timeout_failures += 1
+                elif fr == "pool_timeout":
+                    timeout_failures += 1
+                    pool_timeout_failures += 1
+                elif fr == "timeout":
+                    timeout_failures += 1
+                    read_timeout_failures += 1
                 elif fr == "connection_error":
                     connection_failures += 1
+                elif fr == "http_client_error":
+                    http_client_failures += 1
+                elif fr == "http_server_error":
+                    http_server_failures += 1
                 elif fr == "span_validation_failed":
                     span_validation_failures += 1
-                elif fr == "invalid_json_or_schema":
+                elif fr in {"invalid_json", "invalid_schema", "empty_response", "invalid_json_or_schema"}:
                     invalid_response_failures += 1
+                else:
+                    unexpected_provider_failures += 1
 
             if assessment.relationship in {
                 "unverifiable",
@@ -437,8 +483,12 @@ def make_claim_verification_node(deps: ResearchGraphDeps):
             fallback_count=fallback_count,
             timeout_failures=timeout_failures,
             connection_failures=connection_failures,
+            connect_timeout_failures=connect_timeout_failures,
+            http_client_failures=http_client_failures,
+            http_server_failures=http_server_failures,
             invalid_response_failures=invalid_response_failures,
             span_validation_failures=span_validation_failures,
+            unexpected_provider_failures=unexpected_provider_failures,
             llm_attempted_count=llm_attempted_count,
         )
         total_skipped = (
@@ -468,9 +518,16 @@ def make_claim_verification_node(deps: ResearchGraphDeps):
             "cache_misses": cache_misses,
             "fallback_count": fallback_count,
             "timeout_failures": timeout_failures,
+            "connect_timeout_failures": connect_timeout_failures,
+            "read_timeout_failures": read_timeout_failures,
+            "write_timeout_failures": write_timeout_failures,
+            "pool_timeout_failures": pool_timeout_failures,
             "connection_failures": connection_failures,
+            "http_client_failures": http_client_failures,
+            "http_server_failures": http_server_failures,
             "invalid_response_failures": invalid_response_failures,
             "span_validation_failures": span_validation_failures,
+            "unexpected_provider_failures": unexpected_provider_failures,
             "hard_constraint_enforced_count": hard_constraint_enforced_count,
             "unresolved_count": unresolved_count,
             "contradiction_groups_count": len(contradiction_groups),

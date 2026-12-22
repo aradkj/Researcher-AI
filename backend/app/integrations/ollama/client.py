@@ -10,7 +10,15 @@ from typing import Any
 
 import httpx
 
-from app.core.exceptions import ExternalServiceError
+from app.core.exceptions import (
+    ExternalServiceError,
+    OllamaConnectionError,
+    OllamaEmptyResponseError,
+    OllamaHTTPError,
+    OllamaInvalidResponseError,
+    OllamaTimeoutError,
+    OllamaTransportError,
+)
 from app.core.security import validate_local_ollama_url
 
 
@@ -162,7 +170,12 @@ class OllamaClient:
     ) -> OllamaGenerationResult:
         """Send a non-streaming chat completion request to Ollama."""
         if not model:
-            raise ExternalServiceError("No Ollama model specified.")
+            raise OllamaHTTPError(
+                "No Ollama model specified.",
+                http_status=None,
+                error_code="http_client_error",
+                retryable=False,
+            )
 
         payload: dict[str, Any] = {
             "model": model,
@@ -176,20 +189,43 @@ class OllamaClient:
         if json_mode:
             payload["format"] = "json"
 
+        effective_timeout = float(timeout_seconds or self.timeout_seconds)
         start = time.perf_counter()
-        client, owns = self._client(timeout=float(timeout_seconds or self.timeout_seconds))
+        client, owns = self._client(timeout=effective_timeout)
         try:
             resp = await client.post(f"{self.base_url}/api/chat", json=payload)
             if resp.status_code == 404:
-                raise ExternalServiceError(
-                    f"Model '{model}' is not available in Ollama. Pull it before running."
+                raise OllamaHTTPError(
+                    f"Model '{model}' is not available in Ollama. Pull it before running.",
+                    http_status=404,
+                    error_code="http_client_error",
+                    retryable=False,
                 )
-            resp.raise_for_status()
-            data = resp.json()
+            if resp.status_code >= 400:
+                raise OllamaHTTPError(
+                    f"Ollama chat request failed with HTTP {resp.status_code} for model '{model}'.",
+                    http_status=resp.status_code,
+                )
+            try:
+                data = resp.json()
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise OllamaInvalidResponseError(
+                    f"Ollama returned invalid JSON for model '{model}'."
+                ) from exc
+            if not isinstance(data, dict):
+                raise OllamaInvalidResponseError(
+                    f"Ollama returned a non-object JSON payload for model '{model}'."
+                )
             message = data.get("message") or {}
+            if not isinstance(message, dict):
+                raise OllamaInvalidResponseError(
+                    f"Ollama returned a malformed message payload for model '{model}'."
+                )
             content = str(message.get("content", "")).strip()
             if not content:
-                raise ExternalServiceError(f"Ollama returned an empty response for model '{model}'.")
+                raise OllamaEmptyResponseError(
+                    f"Ollama returned an empty response for model '{model}'."
+                )
             latency = int((time.perf_counter() - start) * 1000)
             return OllamaGenerationResult(
                 model=str(data.get("model", model)),
@@ -203,14 +239,49 @@ class OllamaClient:
                     "done_reason": data.get("done_reason"),
                 },
             )
+        except OllamaTransportError:
+            raise
         except ExternalServiceError:
             raise
+        except httpx.ConnectTimeout as exc:
+            raise OllamaTimeoutError(
+                f"Ollama connect timed out after {effective_timeout}s for model '{model}'.",
+                timeout_type="connect",
+            ) from exc
+        except httpx.ReadTimeout as exc:
+            raise OllamaTimeoutError(
+                f"Ollama read timed out after {effective_timeout}s for model '{model}'.",
+                timeout_type="read",
+            ) from exc
+        except httpx.WriteTimeout as exc:
+            raise OllamaTimeoutError(
+                f"Ollama write timed out after {effective_timeout}s for model '{model}'.",
+                timeout_type="write",
+            ) from exc
+        except httpx.PoolTimeout as exc:
+            raise OllamaTimeoutError(
+                f"Ollama pool timed out after {effective_timeout}s for model '{model}'.",
+                timeout_type="pool",
+            ) from exc
         except httpx.TimeoutException as exc:
-            raise ExternalServiceError(
-                f"Ollama request timed out after {timeout_seconds or self.timeout_seconds}s for model '{model}'."
+            raise OllamaTimeoutError(
+                f"Ollama request timed out after {effective_timeout}s for model '{model}'.",
+                timeout_type="read",
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            raise OllamaHTTPError(
+                f"Ollama chat request failed with HTTP {status} for model '{model}'.",
+                http_status=status,
+            ) from exc
+        except (httpx.ConnectError, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise OllamaConnectionError(
+                f"Ollama server unreachable for model '{model}'."
             ) from exc
         except httpx.HTTPError as exc:
-            raise ExternalServiceError(f"Ollama chat request failed: {exc}") from exc
+            raise OllamaConnectionError(
+                f"Ollama transport request failed for model '{model}'."
+            ) from exc
         finally:
             if owns:
                 await client.aclose()

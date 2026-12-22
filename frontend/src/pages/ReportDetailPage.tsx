@@ -181,6 +181,21 @@ export function ReportDetailPage() {
                   {String(semanticSummary.fallback_count ?? 0)} | Unverified skips:{" "}
                   {String(semanticSummary.unverified_excerpt_skips ?? 0)}
                 </span>
+                {Number(semanticSummary.connection_failures ?? 0) > 0 && (
+                  <Tag color="red">Connection failures: {String(semanticSummary.connection_failures)}</Tag>
+                )}
+                {Number(semanticSummary.timeout_failures ?? 0) > 0 && (
+                  <Tag color="orange">Timeouts: {String(semanticSummary.timeout_failures)}</Tag>
+                )}
+                {Number(semanticSummary.http_client_failures ?? 0) > 0 && (
+                  <Tag color="red">HTTP 4xx: {String(semanticSummary.http_client_failures)}</Tag>
+                )}
+                {Number(semanticSummary.http_server_failures ?? 0) > 0 && (
+                  <Tag color="red">HTTP 5xx: {String(semanticSummary.http_server_failures)}</Tag>
+                )}
+                {Number(semanticSummary.invalid_response_failures ?? 0) > 0 && (
+                  <Tag color="orange">Invalid output: {String(semanticSummary.invalid_response_failures)}</Tag>
+                )}
               </Space>
             </Descriptions.Item>
           )}
