@@ -44,7 +44,9 @@ from app.core.exceptions import (
     OllamaEmptyResponseError,
     OllamaHTTPError,
     OllamaInvalidResponseError,
+    OllamaProtocolError,
     OllamaTimeoutError,
+    OllamaUnexpectedError,
 )
 from app.core.logging import get_logger
 from app.integrations.ollama.client import OllamaClient, extract_json_object
@@ -71,6 +73,10 @@ def classify_semantic_exception(exc: BaseException) -> tuple[str, bool]:
         return "empty_response", False
     if isinstance(exc, OllamaInvalidResponseError):
         return "invalid_json", False
+    if isinstance(exc, OllamaProtocolError):
+        return "protocol_error", False
+    if isinstance(exc, OllamaUnexpectedError):
+        return "unexpected_provider_error", False
     if isinstance(exc, ValidationError):
         return "invalid_schema", False
     if isinstance(exc, (json.JSONDecodeError, ValueError)):

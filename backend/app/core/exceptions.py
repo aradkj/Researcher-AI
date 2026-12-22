@@ -171,6 +171,25 @@ class OllamaEmptyResponseError(OllamaTransportError):
         super().__init__(message, error_code="empty_response", retryable=False, details=details)
 
 
+class OllamaProtocolError(OllamaTransportError):
+    error_code = "protocol_error"
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message, error_code="protocol_error", retryable=False, details=details)
+
+
+class OllamaUnexpectedError(OllamaTransportError):
+    error_code = "unexpected_provider_error"
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            message,
+            error_code="unexpected_provider_error",
+            retryable=False,
+            details=details,
+        )
+
+
 class ServiceUnavailableError(AppError):
     status_code = 503
     error_code = "service_unavailable"

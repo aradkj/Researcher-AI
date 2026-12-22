@@ -20,7 +20,13 @@ from app.agents.checkpointer import (
 from app.core.exceptions import ExternalServiceError
 from app.db.base import Base
 from app.db.models import LangGraphCheckpoint, ResearchTask
-from app.integrations.ollama.client import OllamaClient, OllamaModelInfo, extract_json_object
+from app.integrations.ollama.client import (
+    OllamaClient,
+    OllamaHealthResult,
+    OllamaModelInfo,
+    OllamaRunningModelsResult,
+    extract_json_object,
+)
 from app.services import ollama_service
 from app.services.event_service import (
     EventBroker,
@@ -324,7 +330,7 @@ async def test_w41_ollama_client_full_error_and_success_paths() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(_timeout_handler)) as http:
         client = OllamaClient("http://127.0.0.1:11434", http_client=http)
         ok, _, msg = await client.check_health()
-        assert ok is False and "unreachable" in (msg or "").lower()
+        assert ok is False and "timed out" in (msg or "").lower()
         with pytest.raises(ExternalServiceError):
             await client.list_models()
         with pytest.raises(ExternalServiceError, match="timed out"):
@@ -358,8 +364,14 @@ async def test_w41_ollama_service_sync_and_inference(isolated_db) -> None:
     with (
         patch("app.services.ollama_service.db_session", side_effect=ctx),
         patch("app.services.ollama_service.get_effective_runtime_config", return_value=fake_cfg),
-        patch("app.integrations.ollama.client.OllamaClient.check_health", new=AsyncMock(return_value=(True, 5, "ok"))),
-        patch("app.integrations.ollama.client.OllamaClient.list_running_models", new=AsyncMock(return_value=[])),
+        patch(
+            "app.integrations.ollama.client.OllamaClient.check_health_detailed",
+            new=AsyncMock(return_value=OllamaHealthResult(reachable=True, latency_ms=5, status="reachable", message="ok")),
+        ),
+        patch(
+            "app.integrations.ollama.client.OllamaClient.observe_running_models",
+            new=AsyncMock(return_value=OllamaRunningModelsResult(status="available", models=[])),
+        ),
         patch("app.integrations.ollama.client.OllamaClient.list_models", new=AsyncMock(return_value=discovered)),
     ):
         status = await ollama_service.sync_and_get_models_status_async()
@@ -371,7 +383,10 @@ async def test_w41_ollama_service_sync_and_inference(isolated_db) -> None:
     with (
         patch("app.services.ollama_service.db_session", side_effect=ctx),
         patch("app.services.ollama_service.get_effective_runtime_config", return_value=fake_cfg),
-        patch("app.integrations.ollama.client.OllamaClient.check_health", new=AsyncMock(return_value=(False, 5, "refused"))),
+        patch(
+            "app.integrations.ollama.client.OllamaClient.check_health_detailed",
+            new=AsyncMock(return_value=OllamaHealthResult(reachable=False, latency_ms=5, status="connection_error", error_code="connection_error", message="refused")),
+        ),
     ):
         down = await ollama_service.sync_and_get_models_status_async()
         assert down.ollama_connected is False and down.error == "refused"

@@ -89,11 +89,14 @@ async def sync_and_get_models_status_async() -> ModelsStatusResponse:
         num_ctx=int(effective["ollama_num_ctx"]),
     )
     default_model = str(effective["ollama_default_model"])
-    connected, _, health_msg = await client.check_health()
-    running_models = await client.list_running_models() if connected else []
+    health = await client.check_health_detailed()
+    connected = health.reachable
+    running_models: list[dict[str, Any]] = []
     error: str | None = None
 
     if connected:
+        running_obs = await client.observe_running_models()
+        running_models = running_obs.models if running_obs.status == "available" else []
         try:
             discovered = await client.list_models()
             models_out = await asyncio.to_thread(
@@ -102,10 +105,14 @@ async def sync_and_get_models_status_async() -> ModelsStatusResponse:
                 default_model=default_model,
                 num_ctx=client.num_ctx,
             )
-        except Exception as exc:
-            error = str(exc)
+            if running_obs.status != "available":
+                error = running_obs.message
+        except ExternalServiceError as exc:
+            error = exc.message
+        except Exception:
+            error = "Failed to discover installed Ollama models."
     else:
-        error = health_msg or "Ollama server is unreachable."
+        error = health.message or "Ollama server is unreachable."
 
     return ModelsStatusResponse(
         ollama_connected=connected,
@@ -153,11 +160,11 @@ async def test_model_inference_async(
             latency_ms=elapsed,
             error=exc.message,
         )
-    except Exception as exc:
+    except Exception:
         elapsed = int((time.perf_counter() - start) * 1000)
         return ModelTestResponse(
             success=False,
             model_name=target,
             latency_ms=elapsed,
-            error=str(exc),
+            error="Unexpected error during model inference test.",
         )
