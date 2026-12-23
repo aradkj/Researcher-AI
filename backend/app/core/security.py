@@ -119,6 +119,8 @@ def canonicalize_url(url: str) -> str:
     if not url or not isinstance(url, str):
         raise SecurityViolationError("URL must be a non-empty string.")
     raw = url.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise SecurityViolationError("URL must not contain control characters.")
     if len(raw) > MAX_URL_LENGTH:
         raise SecurityViolationError(f"URL exceeds maximum allowed length ({MAX_URL_LENGTH}).")
 

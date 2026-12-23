@@ -203,6 +203,42 @@ export interface ResearchTaskSummary {
   updated_at: string;
 }
 
+export interface RateLimiterProviderStats {
+  acquisition_attempts?: number;
+  acquired_count?: number;
+  released_count?: number;
+  wait_count?: number;
+  rejected_count?: number;
+  timeout_count?: number;
+  cancelled_count?: number;
+  failed_count?: number;
+  total_wait_ms?: number;
+  max_wait_ms?: number;
+  active_count?: number;
+  waiting_count?: number;
+}
+
+export interface RateLimiterDiagnostics {
+  scope?: "task" | "shared_process" | string;
+  task_id?: string;
+  max_concurrency?: number;
+  min_interval_seconds?: number;
+  providers?: Record<string, RateLimiterProviderStats>;
+}
+
+export interface RetryDiagnostics {
+  retry_count?: number;
+  retry_wait_ms?: number;
+  max_retry_wait_ms?: number;
+}
+
+export interface ExecutionMetaDiagnostics {
+  iteration?: number;
+  stage?: string;
+  partial?: boolean;
+  cancelled?: boolean;
+}
+
 export interface SearchDiagnostics {
   planned_count?: number;
   initial_planned_count?: number;
@@ -225,22 +261,7 @@ export interface SearchDiagnostics {
   total_duration_ms?: number;
   coverage_complete?: boolean;
   partial_execution?: boolean;
-  rate_limiter?: {
-    max_concurrency?: number;
-    min_interval_seconds?: number;
-    providers?: Record<
-      string,
-      {
-        acquired_count?: number;
-        wait_count?: number;
-        rejected_count?: number;
-        timeout_count?: number;
-        total_wait_ms?: number;
-        active_count?: number;
-        waiting_count?: number;
-      }
-    >;
-  };
+  rate_limiter?: RateLimiterDiagnostics;
 }
 
 export interface SourceCollectionDiagnostics {
@@ -252,6 +273,7 @@ export interface SourceCollectionDiagnostics {
   new_sources?: number;
   retrieval_attempts?: number;
   fetched_count?: number;
+  extraction_succeeded_count?: number;
   fetch_failed_count?: number;
   blocked_count?: number;
   blocked_this_batch?: number;
@@ -272,9 +294,14 @@ export interface TerminalDiagnostics {
 }
 
 export interface ExecutionDiagnostics {
+  schema_version?: string;
   search?: SearchDiagnostics;
   source_collection?: SourceCollectionDiagnostics;
+  rate_limiter?: RateLimiterDiagnostics;
+  retry?: RetryDiagnostics;
+  execution?: ExecutionMetaDiagnostics;
   terminal?: TerminalDiagnostics;
+  [key: string]: unknown;
 }
 
 export interface ResearchTaskDetail extends ResearchTaskSummary {

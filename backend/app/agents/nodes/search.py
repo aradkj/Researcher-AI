@@ -80,6 +80,7 @@ def make_search_node(deps: ResearchGraphDeps):
         duplicate_hits_skipped = 0
         batch_retry_count = 0
         batch_retry_wait_ms = 0.0
+        batch_max_retry_wait_ms = 0.0
         cancelled_count = 0
         batch_actual_providers: set[str] = set()
         raw_by_canon: dict[str, dict[str, Any]] = {}
@@ -142,6 +143,10 @@ def make_search_node(deps: ResearchGraphDeps):
                 hits = await deps.search_provider.search(query, max_results=deps.search_max_results)
                 batch_retry_count += int(getattr(deps.search_provider, "last_retry_count", 0) or 0)
                 batch_retry_wait_ms += float(getattr(deps.search_provider, "last_retry_wait_ms", 0.0) or 0.0)
+                batch_max_retry_wait_ms = max(
+                    batch_max_retry_wait_ms,
+                    float(getattr(deps.search_provider, "last_max_retry_wait_ms", 0.0) or 0.0),
+                )
                 raw_attempts = getattr(deps.search_provider, "last_attempts", None)
                 if isinstance(raw_attempts, list):
                     provider_attempts = [
@@ -220,6 +225,10 @@ def make_search_node(deps: ResearchGraphDeps):
                 errors.append(f"Query '{query}' failed: {sanitize_error_text(str(exc))}")
                 batch_retry_count += int(getattr(deps.search_provider, "last_retry_count", 0) or 0)
                 batch_retry_wait_ms += float(getattr(deps.search_provider, "last_retry_wait_ms", 0.0) or 0.0)
+                batch_max_retry_wait_ms = max(
+                    batch_max_retry_wait_ms,
+                    float(getattr(deps.search_provider, "last_max_retry_wait_ms", 0.0) or 0.0),
+                )
                 raw_attempts = getattr(deps.search_provider, "last_attempts", None)
                 if isinstance(raw_attempts, list):
                     provider_attempts = [
@@ -263,11 +272,27 @@ def make_search_node(deps: ResearchGraphDeps):
             and m.get("actual_provider") != m.get("configured_provider")
         )
         prev_search_diag = dict(exec_diag.get("search") or {})
+        prev_retry_diag = dict(exec_diag.get("retry") or {})
         follow_up_count = sum(1 for m in executed_meta if m.get("origin") == "follow_up")
         limiter = getattr(deps.search_provider, "rate_limiter", None)
-        rate_limiter_diag = limiter.diagnostics() if limiter is not None and hasattr(limiter, "diagnostics") else None
+        task_corr_id = str(getattr(deps.search_provider, "task_id", "") or state.get("task_id") or "")
+        rate_limiter_diag: dict[str, Any] | None = None
+        if limiter is not None:
+            if task_corr_id and hasattr(limiter, "task_diagnostics"):
+                rate_limiter_diag = limiter.task_diagnostics(task_corr_id)
+            elif hasattr(limiter, "diagnostics"):
+                rate_limiter_diag = limiter.diagnostics()
         total_retry_count = int(prev_search_diag.get("retry_count", 0)) + batch_retry_count
         total_retry_wait_ms = round(float(prev_search_diag.get("retry_wait_ms", 0.0)) + batch_retry_wait_ms, 2)
+        max_retry_wait_ms = round(
+            max(float(prev_retry_diag.get("max_retry_wait_ms", 0.0)), batch_max_retry_wait_ms),
+            2,
+        )
+        retry_diag: dict[str, Any] = {
+            "retry_count": total_retry_count,
+            "retry_wait_ms": total_retry_wait_ms,
+            "max_retry_wait_ms": max_retry_wait_ms,
+        }
         search_diag: dict[str, Any] = {
             "planned_count": len(initial_planned_keys) + follow_up_count,
             "initial_planned_count": len(initial_planned_keys),
@@ -293,7 +318,23 @@ def make_search_node(deps: ResearchGraphDeps):
         }
         if isinstance(rate_limiter_diag, dict):
             search_diag["rate_limiter"] = rate_limiter_diag
+            exec_diag["rate_limiter"] = rate_limiter_diag
+        exec_diag["schema_version"] = "1.0"
         exec_diag["search"] = search_diag
+        exec_diag["retry"] = retry_diag
+        exec_diag["execution"] = {
+            "iteration": iteration,
+            "stage": "search",
+            "partial": bool(search_diag["partial_execution"]),
+        }
+        sse_diag_envelope: dict[str, Any] = {
+            "schema_version": "1.0",
+            "search": search_diag,
+            "retry": retry_diag,
+            "execution": exec_diag["execution"],
+        }
+        if isinstance(rate_limiter_diag, dict):
+            sse_diag_envelope["rate_limiter"] = rate_limiter_diag
         actual_providers_sorted = sorted(batch_actual_providers)
         provider_label = (
             ", ".join(actual_providers_sorted) if actual_providers_sorted else configured_provider
@@ -316,7 +357,7 @@ def make_search_node(deps: ResearchGraphDeps):
                 "skipped_count": len(skipped_queries),
                 "errors_count": len(errors),
                 "query_metadata": executed_meta[-len(batch) :] if batch else [],
-                "execution_diagnostics": search_diag,
+                "execution_diagnostics": sse_diag_envelope,
             },
         )
         return {

@@ -8,6 +8,7 @@ interface ExecutionDiagnosticsPanelProps {
   executionStatus?: string;
   stopReason?: string | null;
   researchOutcome?: string | null;
+  isLive?: boolean;
 }
 
 function outcomeColor(outcome?: string | null): string {
@@ -32,18 +33,34 @@ export function ExecutionDiagnosticsPanel({
   executionStatus,
   stopReason,
   researchOutcome,
+  isLive = false,
 }: ExecutionDiagnosticsPanelProps) {
-  const search = diagnostics?.search;
-  const sc = diagnostics?.source_collection;
-  const terminal = diagnostics?.terminal;
+  const search = diagnostics?.search && typeof diagnostics.search === "object" ? diagnostics.search : undefined;
+  const sc =
+    diagnostics?.source_collection && typeof diagnostics.source_collection === "object"
+      ? diagnostics.source_collection
+      : undefined;
+  const terminal =
+    diagnostics?.terminal && typeof diagnostics.terminal === "object" ? diagnostics.terminal : undefined;
+  const topRateLimiter =
+    diagnostics?.rate_limiter && typeof diagnostics.rate_limiter === "object"
+      ? diagnostics.rate_limiter
+      : search?.rate_limiter;
+  const retryInfo =
+    diagnostics?.retry && typeof diagnostics.retry === "object" ? diagnostics.retry : undefined;
 
   const effectiveStopReason = stopReason || terminal?.stop_reason || null;
   const effectiveOutcome = researchOutcome || terminal?.research_outcome || null;
   const effectiveStatus = executionStatus || terminal?.execution_status || null;
 
-  const hasAny = Boolean(search || sc || terminal || effectiveStopReason || effectiveOutcome);
+  const hasAny = Boolean(search || sc || terminal || topRateLimiter || retryInfo || effectiveStopReason || effectiveOutcome);
   if (!hasAny) {
-    return <Empty description="Execution diagnostics are not available for this task." />;
+    return (
+      <Space direction="vertical" size="small" style={{ width: "100%" }}>
+        <Tag>Unavailable</Tag>
+        <Empty description="Execution diagnostics are not available for this task." />
+      </Space>
+    );
   }
 
   const showSufficiencyWarning =
@@ -51,10 +68,26 @@ export function ExecutionDiagnosticsPanel({
     effectiveOutcome &&
     effectiveOutcome !== "sufficient";
 
-  const showPartialWarning = Boolean(search?.partial_execution || sc?.partial_acquisition);
+  const showPartialWarning = Boolean(
+    search?.partial_execution || sc?.partial_acquisition || diagnostics?.execution?.partial
+  );
+
+  const retryCount = retryInfo?.retry_count ?? search?.retry_count ?? 0;
+  const retryWaitMs = retryInfo?.retry_wait_ms ?? search?.retry_wait_ms ?? 0;
 
   return (
     <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+      <Space wrap>
+        <Tag color={isLive ? "processing" : "default"}>{isLive ? "Live" : "Final"}</Tag>
+        {showPartialWarning && <Tag color="warning">Partial</Tag>}
+        {diagnostics?.schema_version && (
+          <Tag color="blue">{`Schema ${diagnostics.schema_version}`}</Tag>
+        )}
+        {topRateLimiter?.scope && (
+          <Tag>{`Limiter scope: ${topRateLimiter.scope}`}</Tag>
+        )}
+      </Space>
+
       {showSufficiencyWarning && (
         <Alert
           type={effectiveOutcome === "partial" ? "warning" : "error"}
@@ -123,7 +156,7 @@ export function ExecutionDiagnosticsPanel({
               {`${search.cancelled_count ?? 0} / ${search.skipped_count ?? 0}`}
             </Descriptions.Item>
             <Descriptions.Item label="Retries (Wait ms)">
-              {`${search.retry_count ?? 0} (${search.retry_wait_ms ?? 0} ms)`}
+              {`${retryCount} (${retryWaitMs} ms)`}
             </Descriptions.Item>
             <Descriptions.Item label="Configured Provider">
               {search.configured_provider || "—"}
@@ -146,15 +179,15 @@ export function ExecutionDiagnosticsPanel({
               {search.total_duration_ms !== undefined ? `${search.total_duration_ms} ms` : "—"}
             </Descriptions.Item>
           </Descriptions>
-          {search.rate_limiter?.providers && Object.keys(search.rate_limiter.providers).length > 0 && (
+          {topRateLimiter?.providers && Object.keys(topRateLimiter.providers).length > 0 && (
             <div style={{ marginTop: 12 }}>
               <Text type="secondary" style={{ display: "block", marginBottom: 6 }}>
-                Rate Limiter Snapshot (per-provider)
+                Rate Limiter Snapshot ({topRateLimiter.scope || "per-provider"})
               </Text>
               <Space wrap>
-                {Object.entries(search.rate_limiter.providers).map(([providerName, stats]) => (
+                {Object.entries(topRateLimiter.providers).map(([providerName, stats]) => (
                   <Tag key={providerName}>
-                    {`${providerName}: acq=${stats.acquired_count ?? 0}, waits=${stats.wait_count ?? 0} (${stats.total_wait_ms ?? 0}ms), rej=${stats.rejected_count ?? 0}, timeout=${stats.timeout_count ?? 0}`}
+                    {`${providerName}: acq=${stats.acquired_count ?? 0}, waits=${stats.wait_count ?? 0} (${stats.total_wait_ms ?? 0}ms), rej=${stats.rejected_count ?? 0}, timeout=${stats.timeout_count ?? 0}${stats.cancelled_count ? `, cancel=${stats.cancelled_count}` : ""}`}
                   </Tag>
                 ))}
               </Space>

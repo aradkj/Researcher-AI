@@ -125,11 +125,17 @@ def make_completion_node(deps: ResearchGraphDeps):
         if state.get("cancelled"):
             reason, outcome, summary = resolve_stop_reason_and_outcome(cancelled=True)
             exec_diag = dict(state.get("execution_diagnostics") or {})
+            exec_diag["schema_version"] = "1.0"
             exec_diag["terminal"] = {
                 "execution_status": "cancelled",
                 "stop_reason": reason,
                 "research_outcome": outcome,
                 "completion_summary": summary,
+            }
+            exec_diag["execution"] = {
+                "stage": "cancelled",
+                "partial": True,
+                "cancelled": True,
             }
             ev = await notify(
                 deps,
@@ -191,11 +197,19 @@ def make_completion_node(deps: ResearchGraphDeps):
 
         severity = "info" if outcome == "sufficient" else "warning"
         exec_diag = dict(state.get("execution_diagnostics") or {})
+        exec_diag["schema_version"] = "1.0"
         exec_diag["terminal"] = {
             "execution_status": "completed",
             "stop_reason": reason,
             "research_outcome": outcome,
             "completion_summary": summary,
+        }
+        exec_diag["execution"] = {
+            "stage": "completed",
+            "partial": bool(
+                (exec_diag.get("search") or {}).get("partial_execution")
+                or (exec_diag.get("source_collection") or {}).get("partial_acquisition")
+            ),
         }
         ev = await notify(
             deps,

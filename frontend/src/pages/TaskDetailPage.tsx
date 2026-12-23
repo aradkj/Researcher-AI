@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -22,6 +22,7 @@ import { api } from "../api/client";
 import { ExecutionDiagnosticsPanel } from "../components/ExecutionDiagnosticsPanel";
 import { formatDateTime, StatusTag } from "../components/StatusBadge";
 import type { ExecutionDiagnostics, ExecutionEvent, ResearchTaskDetail } from "../types/api";
+import { mergeDiagnostics } from "../utils/diagnostics";
 import { useEventStream } from "../utils/useEventStream";
 
 const { Title, Text, Paragraph } = Typography;
@@ -34,6 +35,7 @@ export function TaskDetailPage() {
   const [liveDiagnostics, setLiveDiagnostics] = useState<ExecutionDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const seenEventIdsRef = useRef<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -45,8 +47,11 @@ export function TaskDetailPage() {
       ]);
       setTask(detail);
       setEvents(activity.items);
+      for (const item of activity.items) {
+        seenEventIdsRef.current.add(item.id);
+      }
       if (detail.execution_diagnostics && Object.keys(detail.execution_diagnostics).length > 0) {
-        setLiveDiagnostics(detail.execution_diagnostics);
+        setLiveDiagnostics((prev) => mergeDiagnostics(prev, detail.execution_diagnostics));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load task details.");
@@ -58,6 +63,7 @@ export function TaskDetailPage() {
   useEffect(() => {
     setLoading(true);
     setLiveDiagnostics(null);
+    seenEventIdsRef.current.clear();
     void load();
   }, [load]);
 
@@ -65,13 +71,13 @@ export function TaskDetailPage() {
     taskId: id ?? null,
     enabled: Boolean(id && (task?.status === "running" || task?.status === "pending" || task?.status === "queued")),
     onEvent: (ev) => {
+      const isDuplicate = seenEventIdsRef.current.has(ev.id);
+      seenEventIdsRef.current.add(ev.id);
       setEvents((prev) => (prev.some((x) => x.id === ev.id) ? prev : [ev, ...prev]));
-      const payloadDiag = ev.payload_json?.execution_diagnostics as ExecutionDiagnostics | undefined;
-      if (payloadDiag && typeof payloadDiag === "object") {
-        setLiveDiagnostics((prev) => ({
-          ...(prev || {}),
-          ...payloadDiag,
-        }));
+      if (!isDuplicate && ev.payload_json?.execution_diagnostics) {
+        setLiveDiagnostics((prev) =>
+          mergeDiagnostics(prev, ev.payload_json?.execution_diagnostics, ev.stage)
+        );
       }
       if (
         ev.event_type === "task_completed" ||
@@ -327,6 +333,7 @@ export function TaskDetailPage() {
                   executionStatus={task.status}
                   stopReason={task.stop_reason}
                   researchOutcome={task.research_outcome}
+                  isLive={task.status === "running" || task.status === "queued"}
                 />
               ),
             },

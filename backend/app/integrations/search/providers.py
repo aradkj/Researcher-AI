@@ -130,6 +130,7 @@ class ProviderRateLimiter:
         min_interval_seconds: float = 0.0,
         max_waiters: int = 32,
         max_wait_seconds: float = 30.0,
+        max_tracked_tasks: int = 256,
         clock_fn: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
@@ -137,6 +138,7 @@ class ProviderRateLimiter:
         self._min_interval_seconds = max(0.0, float(min_interval_seconds))
         self._max_waiters = max(1, int(max_waiters))
         self._max_wait_seconds = max(0.01, float(max_wait_seconds))
+        self._max_tracked_tasks = max(8, int(max_tracked_tasks))
         self._clock = clock_fn or time.monotonic
         self._sleep = sleep_fn or asyncio.sleep
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -145,8 +147,40 @@ class ProviderRateLimiter:
         self._locks: dict[str, asyncio.Lock] = {}
         self._active: dict[str, int] = {}
         self._waiting: dict[str, int] = {}
-        # Cumulative diagnostics per provider
+        # Shared process-level cumulative diagnostics per provider
         self._stats: dict[str, dict[str, float | int]] = {}
+        # Bounded task-scoped diagnostics: task_id -> provider -> metrics
+        self._task_stats: dict[str, dict[str, dict[str, float | int]]] = {}
+
+    def _new_bucket(self) -> dict[str, float | int]:
+        return {
+            "acquisition_attempts": 0,
+            "acquired_count": 0,
+            "released_count": 0,
+            "wait_count": 0,
+            "rejected_count": 0,
+            "timeout_count": 0,
+            "cancelled_count": 0,
+            "failed_count": 0,
+            "total_wait_ms": 0.0,
+            "max_wait_ms": 0.0,
+        }
+
+    def _get_task_bucket(self, task_id: str | None, provider: str) -> dict[str, float | int] | None:
+        if not task_id:
+            return None
+        tid = str(task_id).strip()
+        if not tid:
+            return None
+        if tid not in self._task_stats:
+            if len(self._task_stats) >= self._max_tracked_tasks:
+                oldest_key = next(iter(self._task_stats))
+                self._task_stats.pop(oldest_key, None)
+            self._task_stats[tid] = {}
+        per_task = self._task_stats[tid]
+        if provider not in per_task:
+            per_task[provider] = self._new_bucket()
+        return per_task[provider]
 
     def _ensure_loop(self) -> None:
         try:
@@ -162,13 +196,7 @@ class ProviderRateLimiter:
 
     def _get_stats(self, provider: str) -> dict[str, float | int]:
         if provider not in self._stats:
-            self._stats[provider] = {
-                "acquired_count": 0,
-                "wait_count": 0,
-                "rejected_count": 0,
-                "timeout_count": 0,
-                "total_wait_ms": 0.0,
-            }
+            self._stats[provider] = self._new_bucket()
         return self._stats[provider]
 
     def _get_sem(self, provider: str) -> asyncio.Semaphore:
@@ -183,13 +211,27 @@ class ProviderRateLimiter:
             self._locks[provider] = asyncio.Lock()
         return self._locks[provider]
 
-    async def acquire_slot(self, provider: str) -> asyncio.Semaphore:
+    async def acquire_slot(
+        self,
+        provider: str,
+        *,
+        task_id: str | None = None,
+    ) -> asyncio.Semaphore:
         key = str(provider or "default").strip().lower()
         sem = self._get_sem(key)
         stats = self._get_stats(key)
+        t_stats = self._get_task_bucket(task_id, key)
+        stats["acquisition_attempts"] = int(stats["acquisition_attempts"]) + 1
+        if t_stats is not None:
+            t_stats["acquisition_attempts"] = int(t_stats["acquisition_attempts"]) + 1
+
         current_waiting = self._waiting.get(key, 0)
         if current_waiting >= self._max_waiters:
             stats["rejected_count"] = int(stats["rejected_count"]) + 1
+            stats["failed_count"] = int(stats["failed_count"]) + 1
+            if t_stats is not None:
+                t_stats["rejected_count"] = int(t_stats["rejected_count"]) + 1
+                t_stats["failed_count"] = int(t_stats["failed_count"]) + 1
             raise ProviderRateLimitError(
                 f"Rate-limiter queue full for provider '{key}' (max_waiters={self._max_waiters}).",
                 provider=key,
@@ -208,6 +250,10 @@ class ProviderRateLimiter:
                 acquired = True
             except TimeoutError as exc:
                 stats["timeout_count"] = int(stats["timeout_count"]) + 1
+                stats["failed_count"] = int(stats["failed_count"]) + 1
+                if t_stats is not None:
+                    t_stats["timeout_count"] = int(t_stats["timeout_count"]) + 1
+                    t_stats["failed_count"] = int(t_stats["failed_count"]) + 1
                 raise ProviderRateLimitError(
                     f"Timed out waiting for rate-limit slot for provider '{key}' "
                     f"after {self._max_wait_seconds}s.",
@@ -225,8 +271,15 @@ class ProviderRateLimiter:
                             waited = True
                             await self._sleep(wait)
                     self._last_call[key] = self._clock()
-        except BaseException:
+        except asyncio.CancelledError:
+            stats["cancelled_count"] = int(stats["cancelled_count"]) + 1
+            if t_stats is not None:
+                t_stats["cancelled_count"] = int(t_stats["cancelled_count"]) + 1
             if acquired:
+                sem.release()
+            raise
+        except BaseException:
+            if not isinstance(self, type(None)) and acquired:
                 sem.release()
             raise
         finally:
@@ -234,36 +287,96 @@ class ProviderRateLimiter:
 
         elapsed_ms = max(0.0, (self._clock() - wait_t0) * 1000.0)
         stats["acquired_count"] = int(stats["acquired_count"]) + 1
+        if t_stats is not None:
+            t_stats["acquired_count"] = int(t_stats["acquired_count"]) + 1
         if waited or elapsed_ms >= 1.0:
             stats["wait_count"] = int(stats["wait_count"]) + 1
             stats["total_wait_ms"] = round(float(stats["total_wait_ms"]) + elapsed_ms, 2)
+            stats["max_wait_ms"] = round(max(float(stats["max_wait_ms"]), elapsed_ms), 2)
+            if t_stats is not None:
+                t_stats["wait_count"] = int(t_stats["wait_count"]) + 1
+                t_stats["total_wait_ms"] = round(float(t_stats["total_wait_ms"]) + elapsed_ms, 2)
+                t_stats["max_wait_ms"] = round(max(float(t_stats["max_wait_ms"]), elapsed_ms), 2)
         self._active[key] = self._active.get(key, 0) + 1
         return sem
 
-    def release_slot(self, provider: str, sem: asyncio.Semaphore) -> None:
+    def release_slot(
+        self,
+        provider: str,
+        sem: asyncio.Semaphore,
+        *,
+        task_id: str | None = None,
+    ) -> None:
         key = str(provider or "default").strip().lower()
         self._active[key] = max(0, self._active.get(key, 1) - 1)
+        stats = self._get_stats(key)
+        stats["released_count"] = int(stats["released_count"]) + 1
+        t_stats = self._get_task_bucket(task_id, key) if task_id and task_id in self._task_stats else None
+        if t_stats is not None:
+            t_stats["released_count"] = int(t_stats["released_count"]) + 1
         sem.release()
 
+    def task_diagnostics(self, task_id: str | None) -> dict[str, Any]:
+        """Return an isolated, non-destructive diagnostics snapshot for a single task."""
+        tid = str(task_id or "").strip()
+        per_task = self._task_stats.get(tid, {}) if tid else {}
+        providers_diag: dict[str, Any] = {}
+        for key in sorted(per_task.keys()):
+            s = per_task[key]
+            providers_diag[key] = {
+                "acquisition_attempts": int(s["acquisition_attempts"]),
+                "acquired_count": int(s["acquired_count"]),
+                "released_count": int(s["released_count"]),
+                "wait_count": int(s["wait_count"]),
+                "rejected_count": int(s["rejected_count"]),
+                "timeout_count": int(s["timeout_count"]),
+                "cancelled_count": int(s["cancelled_count"]),
+                "failed_count": int(s["failed_count"]),
+                "total_wait_ms": round(float(s["total_wait_ms"]), 2),
+                "max_wait_ms": round(float(s["max_wait_ms"]), 2),
+            }
+        return {
+            "scope": "task",
+            "task_id": tid,
+            "max_concurrency": self._max_concurrency,
+            "min_interval_seconds": self._min_interval_seconds,
+            "providers": providers_diag,
+        }
+
+    def finalize_task_metrics(self, task_id: str | None) -> dict[str, Any]:
+        """Return the final task-scoped metrics snapshot and remove it from memory."""
+        snap = self.task_diagnostics(task_id)
+        tid = str(task_id or "").strip()
+        if tid:
+            self._task_stats.pop(tid, None)
+        return snap
+
     def diagnostics(self) -> dict[str, Any]:
-        """Return a bounded snapshot of per-provider rate-limiter diagnostics."""
+        """Return a bounded snapshot of shared process-wide per-provider rate-limiter state."""
         providers_diag: dict[str, Any] = {}
         for key in sorted(set(self._stats.keys()) | set(self._semaphores.keys())):
             s = self._get_stats(key)
             providers_diag[key] = {
+                "acquisition_attempts": int(s["acquisition_attempts"]),
                 "acquired_count": int(s["acquired_count"]),
+                "released_count": int(s["released_count"]),
                 "wait_count": int(s["wait_count"]),
                 "rejected_count": int(s["rejected_count"]),
                 "timeout_count": int(s["timeout_count"]),
+                "cancelled_count": int(s["cancelled_count"]),
+                "failed_count": int(s["failed_count"]),
                 "total_wait_ms": round(float(s["total_wait_ms"]), 2),
+                "max_wait_ms": round(float(s["max_wait_ms"]), 2),
                 "active_count": self._active.get(key, 0),
                 "waiting_count": self._waiting.get(key, 0),
             }
         return {
+            "scope": "shared_process",
             "max_concurrency": self._max_concurrency,
             "min_interval_seconds": self._min_interval_seconds,
             "max_waiters": self._max_waiters,
             "max_wait_seconds": self._max_wait_seconds,
+            "tracked_tasks": len(self._task_stats),
             "providers": providers_diag,
         }
 
@@ -276,6 +389,7 @@ class ProviderRateLimiter:
         self._active.clear()
         self._waiting.clear()
         self._stats.clear()
+        self._task_stats.clear()
 
 
 @dataclass(slots=True)
@@ -843,6 +957,7 @@ class FallbackSearchProvider(SearchProvider):
     max_backoff_seconds: float = 30.0
     jitter_ratio: float = 0.2
     rate_limiter: ProviderRateLimiter | None = None
+    task_id: str = ""
     sleep_fn: Callable[[float], Awaitable[Any]] | None = None
     jitter_fn: Callable[[float], float] | None = None
     last_errors: list[str] = field(default_factory=list)
@@ -851,6 +966,7 @@ class FallbackSearchProvider(SearchProvider):
     last_provider_used: str = ""
     last_retry_count: int = 0
     last_retry_wait_ms: float = 0.0
+    last_max_retry_wait_ms: float = 0.0
 
     def __post_init__(self) -> None:
         if self.providers:
@@ -891,6 +1007,8 @@ class FallbackSearchProvider(SearchProvider):
         self.last_provider_used = ""
         self.last_retry_count = 0
         self.last_retry_wait_ms = 0.0
+        self.last_max_retry_wait_ms = 0.0
+        task_corr_id = self.task_id or None
         auth_errors: list[str] = []
         transient_errors: list[str] = []
         attempts = 0
@@ -914,7 +1032,7 @@ class FallbackSearchProvider(SearchProvider):
                 sem: asyncio.Semaphore | None = None
                 try:
                     if self.rate_limiter is not None:
-                        sem = await self.rate_limiter.acquire_slot(provider.name)
+                        sem = await self.rate_limiter.acquire_slot(provider.name, task_id=task_corr_id)
                     results = await provider.search(query, max_results=max_results)
                     dur_ms = round((time.monotonic() - t0) * 1000, 1)
                     if results:
@@ -951,19 +1069,21 @@ class FallbackSearchProvider(SearchProvider):
                     )
                     if can_retry:
                         delay = self._compute_backoff(retry_idx, exc.retry_after_seconds)
+                        delay_ms = round(delay * 1000.0, 2)
                         retry_idx += 1
                         self.last_retry_count += 1
-                        self.last_retry_wait_ms = round(self.last_retry_wait_ms + delay * 1000.0, 2)
+                        self.last_retry_wait_ms = round(self.last_retry_wait_ms + delay_ms, 2)
+                        self.last_max_retry_wait_ms = round(max(self.last_max_retry_wait_ms, delay_ms), 2)
                         self.last_attempt_durations_ms.append(
                             {
                                 "provider": provider.name,
                                 "outcome": "retry_scheduled",
                                 "duration_ms": dur_ms,
-                                "retry_delay_ms": round(delay * 1000.0, 1),
+                                "retry_delay_ms": round(delay_ms, 1),
                             }
                         )
                         if sem is not None and self.rate_limiter is not None:
-                            self.rate_limiter.release_slot(provider.name, sem)
+                            self.rate_limiter.release_slot(provider.name, sem, task_id=task_corr_id)
                             sem = None
                         if delay > 0:
                             await sleeper(delay)
@@ -981,7 +1101,7 @@ class FallbackSearchProvider(SearchProvider):
                 finally:
                     if sem is not None:
                         if self.rate_limiter is not None:
-                            self.rate_limiter.release_slot(provider.name, sem)
+                            self.rate_limiter.release_slot(provider.name, sem, task_id=task_corr_id)
                         else:
                             sem.release()
             if saw_empty_success and not self.fallback_on_empty:
@@ -1023,6 +1143,7 @@ def build_search_provider(
     enable_fallback: bool = True,
     fallback_on_empty: bool = False,
     rate_limiter: ProviderRateLimiter | None = None,
+    task_id: str = "",
     max_retries_per_provider: int = 0,
     base_backoff_seconds: float = 0.25,
     max_backoff_seconds: float = 30.0,
@@ -1043,6 +1164,7 @@ def build_search_provider(
                 providers=[tavily, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)],
                 fallback_on_empty=fallback_on_empty,
                 rate_limiter=rate_limiter,
+                task_id=task_id,
                 max_retries_per_provider=max_retries_per_provider,
                 base_backoff_seconds=base_backoff_seconds,
                 max_backoff_seconds=max_backoff_seconds,
@@ -1053,6 +1175,7 @@ def build_search_provider(
                 fallback_on_empty=fallback_on_empty,
                 max_provider_attempts=1,
                 rate_limiter=rate_limiter,
+                task_id=task_id,
                 max_retries_per_provider=max_retries_per_provider,
                 base_backoff_seconds=base_backoff_seconds,
                 max_backoff_seconds=max_backoff_seconds,
@@ -1071,6 +1194,7 @@ def build_search_provider(
                 providers=[brave, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)],
                 fallback_on_empty=fallback_on_empty,
                 rate_limiter=rate_limiter,
+                task_id=task_id,
                 max_retries_per_provider=max_retries_per_provider,
                 base_backoff_seconds=base_backoff_seconds,
                 max_backoff_seconds=max_backoff_seconds,
@@ -1081,6 +1205,7 @@ def build_search_provider(
                 fallback_on_empty=fallback_on_empty,
                 max_provider_attempts=1,
                 rate_limiter=rate_limiter,
+                task_id=task_id,
                 max_retries_per_provider=max_retries_per_provider,
                 base_backoff_seconds=base_backoff_seconds,
                 max_backoff_seconds=max_backoff_seconds,
@@ -1094,6 +1219,7 @@ def build_search_provider(
                 fallback_on_empty=fallback_on_empty,
                 max_provider_attempts=1,
                 rate_limiter=rate_limiter,
+                task_id=task_id,
                 max_retries_per_provider=max_retries_per_provider,
                 base_backoff_seconds=base_backoff_seconds,
                 max_backoff_seconds=max_backoff_seconds,

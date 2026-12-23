@@ -1043,6 +1043,7 @@ async def _execute_research_task(
                     timeout_seconds=int(claimed["search_timeout"]),
                     fallback_on_empty=bool(claimed.get("search_fallback_on_empty", False)),
                     rate_limiter=execution_manager.get_rate_limiter(),
+                    task_id=task_id,
                 )
 
                 async def on_stage_event(
@@ -1146,6 +1147,12 @@ async def _execute_research_task(
     finally:
         if acquired:
             research_sem.release()
+        final_limiter_diag = execution_manager.get_rate_limiter().finalize_task_metrics(task_id)
+        if final_state is not None and final_limiter_diag.get("providers"):
+            merged_diag = dict(final_state.get("execution_diagnostics") or {})
+            merged_diag["schema_version"] = "1.0"
+            merged_diag["rate_limiter"] = final_limiter_diag
+            final_state["execution_diagnostics"] = merged_diag
 
     duration_ms = int((time.perf_counter() - start_ts) * 1000)
 

@@ -117,10 +117,13 @@ def make_source_collection_node(
         active_budget_used = sum(1 for s in existing_sources if s.get("status") != "blocked")
         existing_blocked_count = sum(1 for s in existing_sources if s.get("status") == "blocked")
         unique_candidates_seen: set[str] = set()
+        budget_rejected_canonical: set[str] = set()
+        extraction_succeeded_count = 0
 
         raw_items = list(state.get("raw_search_results", []))
         for item in raw_items:
             if should_abort(state, deps):
+                exec_diag["schema_version"] = "1.0"
                 exec_diag["source_collection"] = {
                     "raw_results_count": len(raw_items),
                     "total_sources": len(existing_sources),
@@ -133,6 +136,11 @@ def make_source_collection_node(
                     "retrieval_attempts": retrieval_attempts,
                     "skipped_budget_count": skipped_budget_count,
                     "partial_acquisition": True,
+                }
+                exec_diag["execution"] = {
+                    "stage": "cancelled",
+                    "partial": True,
+                    "cancelled": True,
                 }
                 return {
                     "cancelled": True,
@@ -147,35 +155,24 @@ def make_source_collection_node(
                 continue
             try:
                 canon_url = canonicalize_url(url)
-            except Exception as exc:
+            except Exception:
+                # P7.1-AUD-04: Syntactically invalid/malformed URLs increment ONLY
+                # invalid_candidates_count (never blocked_count, never active budget).
                 invalid_candidates_count += 1
-                blocked_count += 1
-                if existing_blocked_count + blocked_count <= max_blocked_records:
-                    existing_sources.append(
-                        _blocked_source_record(
-                            item,
-                            url=url,
-                            canon_url=url,
-                            default_provider=deps.search_provider.name,
-                            reason=str(exc),
-                        )
-                    )
                 continue
-            if canon_url in seen_canonical:
+            # P7.1-AUD-01: Check duplicate status BEFORE budget check, including
+            # URLs previously rejected for budget exhaustion.
+            if canon_url in seen_canonical or canon_url in budget_rejected_canonical:
                 duplicate_sources_skipped += 1
                 continue
             unique_candidates_seen.add(canon_url)
 
-            # Enforce unique non-blocked source budget AFTER deduplication & invalid filtering
-            if active_budget_used >= max_sources:
-                skipped_budget_count += 1
-                continue
-            seen_canonical.add(canon_url)
-
-            # Strict SSRF check before any outbound fetch (blocked items do NOT consume active budget)
+            # Strict SSRF check BEFORE budget rejection so blocked URLs are never
+            # misclassified as budget_rejected and never consume active source budget.
             try:
                 validate_external_url(url, resolve_dns=deps.resolve_dns_for_fetch)
             except Exception as exc:
+                seen_canonical.add(canon_url)
                 blocked_count += 1
                 if existing_blocked_count + blocked_count <= max_blocked_records:
                     existing_sources.append(
@@ -188,6 +185,13 @@ def make_source_collection_node(
                         )
                     )
                 continue
+
+            # Enforce unique non-blocked source budget AFTER invalid, duplicate & SSRF checks.
+            if active_budget_used >= max_sources:
+                budget_rejected_canonical.add(canon_url)
+                skipped_budget_count += 1
+                continue
+            seen_canonical.add(canon_url)
 
             retrieval_attempts += 1
             try:
@@ -273,6 +277,8 @@ def make_source_collection_node(
                     retrieved_at=utc_iso(),
                 )
             )
+            if extracted:
+                extraction_succeeded_count += 1
             newly_added += 1
             active_budget_used += 1
 
@@ -293,6 +299,7 @@ def make_source_collection_node(
             "new_sources": newly_added,
             "retrieval_attempts": retrieval_attempts,
             "fetched_count": fetched_count,
+            "extraction_succeeded_count": extraction_succeeded_count,
             "fetch_failed_count": fetch_failed_count,
             "blocked_count": total_blocked,
             "blocked_this_batch": blocked_count,
@@ -303,7 +310,12 @@ def make_source_collection_node(
             "total_duration_ms": round((time.monotonic() - t0) * 1000, 1),
             "partial_acquisition": skipped_budget_count > 0 or fetch_failed_count > 0 or total_blocked > 0,
         }
+        exec_diag["schema_version"] = "1.0"
         exec_diag["source_collection"] = sc_diag
+        exec_diag["execution"] = {
+            "stage": "source_collection",
+            "partial": bool(sc_diag["partial_acquisition"] or (exec_diag.get("search") or {}).get("partial_execution")),
+        }
 
         ev = await notify(
             deps,
@@ -319,7 +331,11 @@ def make_source_collection_node(
                 "skipped_budget_count": skipped_budget_count,
                 "source_language_summary": lang_summary,
                 "english_only_for_persian_question": english_only_for_fa,
-                "execution_diagnostics": sc_diag,
+                "execution_diagnostics": {
+                    "schema_version": "1.0",
+                    "source_collection": sc_diag,
+                    "execution": exec_diag["execution"],
+                },
             },
         )
         return {
