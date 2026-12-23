@@ -24,6 +24,7 @@ export interface ExecutionEvent {
   message: string;
   payload_json: Record<string, unknown>;
   created_at: string;
+  event_seq?: number | null;
 }
 
 export interface ReportSummary {

@@ -22,7 +22,12 @@ import { api } from "../api/client";
 import { ExecutionDiagnosticsPanel } from "../components/ExecutionDiagnosticsPanel";
 import { formatDateTime, StatusTag } from "../components/StatusBadge";
 import type { ExecutionDiagnostics, ExecutionEvent, ResearchTaskDetail } from "../types/api";
-import { mergeDiagnostics } from "../utils/diagnostics";
+import {
+  applyDiagnosticsEvent,
+  createInitialDiagnosticsEventState,
+  mergeDiagnostics,
+  type DiagnosticsEventState,
+} from "../utils/diagnostics";
 import { useEventStream } from "../utils/useEventStream";
 
 const { Title, Text, Paragraph } = Typography;
@@ -35,7 +40,7 @@ export function TaskDetailPage() {
   const [liveDiagnostics, setLiveDiagnostics] = useState<ExecutionDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const diagEventStateRef = useRef<DiagnosticsEventState>(createInitialDiagnosticsEventState());
 
   const load = useCallback(async () => {
     if (!id) return;
@@ -47,12 +52,25 @@ export function TaskDetailPage() {
       ]);
       setTask(detail);
       setEvents(activity.items);
-      for (const item of activity.items) {
-        seenEventIdsRef.current.add(item.id);
+      // Apply historical activity events in chronological order through the reducer
+      const ordered = [...activity.items].reverse();
+      let nextState = diagEventStateRef.current;
+      for (const item of ordered) {
+        nextState = applyDiagnosticsEvent(nextState, item);
       }
       if (detail.execution_diagnostics && Object.keys(detail.execution_diagnostics).length > 0) {
-        setLiveDiagnostics((prev) => mergeDiagnostics(prev, detail.execution_diagnostics));
+        nextState = {
+          ...nextState,
+          diagnostics: mergeDiagnostics(nextState.diagnostics, detail.execution_diagnostics),
+          terminalLocked:
+            nextState.terminalLocked ||
+            detail.status === "completed" ||
+            detail.status === "failed" ||
+            detail.status === "cancelled",
+        };
       }
+      diagEventStateRef.current = nextState;
+      setLiveDiagnostics(nextState.diagnostics);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load task details.");
     } finally {
@@ -63,7 +81,7 @@ export function TaskDetailPage() {
   useEffect(() => {
     setLoading(true);
     setLiveDiagnostics(null);
-    seenEventIdsRef.current.clear();
+    diagEventStateRef.current = createInitialDiagnosticsEventState();
     void load();
   }, [load]);
 
@@ -71,13 +89,11 @@ export function TaskDetailPage() {
     taskId: id ?? null,
     enabled: Boolean(id && (task?.status === "running" || task?.status === "pending" || task?.status === "queued")),
     onEvent: (ev) => {
-      const isDuplicate = seenEventIdsRef.current.has(ev.id);
-      seenEventIdsRef.current.add(ev.id);
       setEvents((prev) => (prev.some((x) => x.id === ev.id) ? prev : [ev, ...prev]));
-      if (!isDuplicate && ev.payload_json?.execution_diagnostics) {
-        setLiveDiagnostics((prev) =>
-          mergeDiagnostics(prev, ev.payload_json?.execution_diagnostics, ev.stage)
-        );
+      const nextState = applyDiagnosticsEvent(diagEventStateRef.current, ev);
+      if (nextState !== diagEventStateRef.current) {
+        diagEventStateRef.current = nextState;
+        setLiveDiagnostics(nextState.diagnostics);
       }
       if (
         ev.event_type === "task_completed" ||

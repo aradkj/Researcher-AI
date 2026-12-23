@@ -1,7 +1,9 @@
-"""Environment-gated PostgreSQL 16 integration tests for Phase 7.0.2.
+"""Environment-gated PostgreSQL 16 integration tests for Phase 7.0.2 / 7.0.3.
 
-Set `TEST_POSTGRES_URL` to an ISOLATED PostgreSQL test database URL (never production)
-to execute these checks:
+Fail-closed safety: refuses to run if `TEST_POSTGRES_URL` matches `DATABASE_URL`
+or does not target a database name containing `test`.
+
+Set `TEST_POSTGRES_URL` to an ISOLATED PostgreSQL test database URL (never production):
 
     $env:TEST_POSTGRES_URL = "postgresql+psycopg://user:pass@127.0.0.1:5432/researcher_test"
     pytest tests/test_phase7_0_2_postgres_integration.py -v
@@ -12,12 +14,14 @@ from __future__ import annotations
 import os
 from collections.abc import Generator
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 from app.db.base import Base
 from app.db.models import ExecutionEvent, ResearchSession, ResearchTask
 from app.db.session import db_session, dispose_engine, init_engine
 from app.schemas.api import ResearchTaskCreateRequest, ResearchTaskDetailOut
+from app.services.event_service import persist_event
 from app.services.research_service import (
     _persist_terminal_state,
     create_research_task,
@@ -25,6 +29,7 @@ from app.services.research_service import (
 )
 
 PG_URL = os.getenv("TEST_POSTGRES_URL", "").strip()
+APP_DB_URL = os.getenv("DATABASE_URL", "").strip()
 
 pytestmark = pytest.mark.skipif(
     not PG_URL,
@@ -32,8 +37,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _assert_safe_isolated_pg_target(url: str) -> None:
+    if APP_DB_URL and url == APP_DB_URL:
+        raise RuntimeError("Refusing to run PG integration tests against DATABASE_URL.")
+    db_name = (urlparse(url).path or "").lstrip("/").lower()
+    if "test" not in db_name:
+        raise RuntimeError(
+            f"Refusing to run PG integration tests against non-test database '{db_name}'."
+        )
+
+
 @pytest.fixture()
 def pg_engine() -> Generator[Any, None, None]:
+    _assert_safe_isolated_pg_target(PG_URL)
     dispose_engine()
     engine = init_engine(PG_URL)
     Base.metadata.create_all(bind=engine)
@@ -101,3 +117,31 @@ def test_pg_queued_cancellation_idempotency(pg_engine: Any) -> None:
         assert ev2 is None
         events = db.query(ExecutionEvent).filter(ExecutionEvent.task_id == tid).all()
         assert sum(1 for e in events if e.event_type == "task_cancelled") == 1
+
+
+def test_pg_event_sequence_uniqueness_and_monotonicity(pg_engine: Any) -> None:
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG seq uniqueness test", auto_start=False)
+        ).id
+    e1 = persist_event(event_type="stage_progress", stage="intake", message="1", task_id=tid)
+    e2 = persist_event(event_type="stage_progress", stage="search", message="2", task_id=tid)
+    assert e1 is not None and e2 is not None
+    assert e1.event_seq is not None and e2.event_seq is not None
+    assert e2.event_seq > e1.event_seq
+
+
+def test_pg_transaction_rollback_preserves_prior_state(pg_engine: Any) -> None:
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG rollback test", auto_start=False)
+        ).id
+    with pytest.raises(RuntimeError), db_session() as db:
+        t = db.get(ResearchTask, tid)
+        assert t is not None
+        t.status = "failed"
+        raise RuntimeError("force rollback")
+    with db_session() as db:
+        reloaded = db.get(ResearchTask, tid)
+        assert reloaded is not None
+        assert reloaded.status == "pending"

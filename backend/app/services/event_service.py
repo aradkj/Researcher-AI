@@ -4,15 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
+
+from sqlalchemy import func, select
 
 from app.core.logging import get_logger
 from app.db.models import AuditRecord, ExecutionEvent
 from app.db.session import db_session
 
 logger = get_logger(__name__)
+
+_SEQ_LOCK = threading.Lock()
+_TASK_EVENT_SEQ: dict[str, int] = {}
+_MAX_SEQ_TASKS = 512
+
+
+def _next_task_event_seq(db: Any, task_id: str) -> int:
+    """Return a monotonic per-task event sequence number (zero-migration ordering metadata)."""
+    with _SEQ_LOCK:
+        if task_id not in _TASK_EVENT_SEQ:
+            if len(_TASK_EVENT_SEQ) >= _MAX_SEQ_TASKS:
+                _TASK_EVENT_SEQ.pop(next(iter(_TASK_EVENT_SEQ)), None)
+            existing_count = int(
+                db.execute(
+                    select(func.count(ExecutionEvent.id)).where(ExecutionEvent.task_id == task_id)
+                ).scalar_one()
+            )
+            _TASK_EVENT_SEQ[task_id] = existing_count
+        _TASK_EVENT_SEQ[task_id] += 1
+        return _TASK_EVENT_SEQ[task_id]
 
 
 @dataclass(slots=True)
@@ -28,6 +51,7 @@ class EventEnvelope:
     message: str
     payload_json: dict[str, Any]
     created_at: str
+    event_seq: int | None = None
 
     def to_sse_data(self) -> str:
         return json.dumps(
@@ -41,6 +65,7 @@ class EventEnvelope:
                 "message": self.message,
                 "payload_json": self.payload_json,
                 "created_at": self.created_at,
+                "event_seq": self.event_seq,
             }
         )
 
@@ -77,6 +102,11 @@ def _load_replay_events(
                     message=r.message,
                     payload_json=dict(r.payload_json or {}),
                     created_at=r.created_at.isoformat(),
+                    event_seq=(
+                        int(r.payload_json["event_seq"])
+                        if isinstance((r.payload_json or {}).get("event_seq"), int)
+                        else None
+                    ),
                 )
                 for r in rows
             ], True
@@ -202,6 +232,11 @@ def persist_event(
     """Persist an ExecutionEvent in the database and return its SSE envelope."""
     try:
         with db_session() as db:
+            final_payload = dict(payload or {})
+            seq: int | None = None
+            if task_id:
+                seq = _next_task_event_seq(db, task_id)
+                final_payload["event_seq"] = seq
             event = ExecutionEvent(
                 task_id=task_id,
                 agent_id=agent_id,
@@ -209,7 +244,7 @@ def persist_event(
                 stage=stage,
                 severity=severity,
                 message=message,
-                payload_json=payload or {},
+                payload_json=final_payload,
             )
             db.add(event)
             db.flush()
@@ -223,6 +258,7 @@ def persist_event(
                 message=event.message,
                 payload_json=dict(event.payload_json or {}),
                 created_at=event.created_at.isoformat(),
+                event_seq=seq,
             )
     except Exception as exc:
         logger.warning("event_persist_failed", error=str(exc), event_type=event_type)

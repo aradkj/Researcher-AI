@@ -135,3 +135,109 @@ export function mergeDiagnostics(
 
   return Object.keys(base).length > 0 ? base : null;
 }
+
+export interface DiagnosticsEventInput {
+  id: string;
+  event_type: string;
+  stage?: string;
+  created_at?: string;
+  event_seq?: number | null;
+  payload_json?: Record<string, unknown> | null;
+}
+
+export interface DiagnosticsEventState {
+  diagnostics: ExecutionDiagnostics | null;
+  lastSeq: number | null;
+  lastTimestampMs: number | null;
+  terminalLocked: boolean;
+  seenIds: Set<string>;
+}
+
+const TERMINAL_EVENT_TYPES = new Set(["task_completed", "task_failed", "task_cancelled"]);
+
+function extractValidSeq(event: DiagnosticsEventInput): number | null {
+  const raw = event.event_seq ?? event.payload_json?.event_seq;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return raw;
+  }
+  return null;
+}
+
+function extractTimestampMs(event: DiagnosticsEventInput): number | null {
+  if (!event.created_at) return null;
+  const parsed = Date.parse(event.created_at);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function createInitialDiagnosticsEventState(): DiagnosticsEventState {
+  return {
+    diagnostics: null,
+    lastSeq: null,
+    lastTimestampMs: null,
+    terminalLocked: false,
+    seenIds: new Set<string>(),
+  };
+}
+
+/**
+ * Authoritative event reducer with duplicate ignoring, monotonic `event_seq`
+ * stale-event rejection, legacy timestamp fallback, and terminal locking.
+ */
+export function applyDiagnosticsEvent(
+  state: DiagnosticsEventState,
+  event: DiagnosticsEventInput
+): DiagnosticsEventState {
+  if (!event?.id || state.seenIds.has(event.id)) {
+    return state;
+  }
+
+  const nextSeen = new Set(state.seenIds);
+  nextSeen.add(event.id);
+  const incomingSeq = extractValidSeq(event);
+  const incomingTs = extractTimestampMs(event);
+  const isTerminal = TERMINAL_EVENT_TYPES.has(event.event_type);
+
+  // Reject any non-terminal event after a terminal snapshot has already been locked
+  if (state.terminalLocked && !isTerminal) {
+    return { ...state, seenIds: nextSeen };
+  }
+
+  // Authoritative monotonic per-task sequence check
+  if (incomingSeq !== null && state.lastSeq !== null && incomingSeq < state.lastSeq) {
+    return { ...state, seenIds: nextSeen };
+  }
+
+  // Safe legacy fallback when sequence metadata is absent (never lexicographic UUID)
+  if (
+    (incomingSeq === null || state.lastSeq === null) &&
+    incomingTs !== null &&
+    state.lastTimestampMs !== null &&
+    incomingTs < state.lastTimestampMs
+  ) {
+    return { ...state, seenIds: nextSeen };
+  }
+
+  const merged = mergeDiagnostics(
+    state.diagnostics,
+    event.payload_json?.execution_diagnostics,
+    event.stage
+  );
+
+  return {
+    diagnostics: merged,
+    lastSeq:
+      incomingSeq !== null
+        ? state.lastSeq === null
+          ? incomingSeq
+          : Math.max(state.lastSeq, incomingSeq)
+        : state.lastSeq,
+    lastTimestampMs:
+      incomingTs !== null
+        ? state.lastTimestampMs === null
+          ? incomingTs
+          : Math.max(state.lastTimestampMs, incomingTs)
+        : state.lastTimestampMs,
+    terminalLocked: state.terminalLocked || isTerminal,
+    seenIds: nextSeen,
+  };
+}

@@ -603,6 +603,73 @@ def delete_task_with_cleanup(db: Session, task_id: str) -> dict[str, Any]:
     return {"deleted_files": deleted_files, "skipped_files": skipped_files}
 
 
+def finalize_execution_diagnostics(
+    *,
+    task_id: str,
+    final_status: str,
+    duration_ms: int,
+    final_state: dict[str, Any] | None = None,
+    failure_msg: str | None = None,
+    rate_limiter: ProviderRateLimiter | None = None,
+    existing_diagnostics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Idempotently build and finalize the authoritative v1.0 execution diagnostics snapshot.
+
+    Always preserves task-scoped rate-limiter metrics even when direct cancellation
+    interrupts execution before LangGraph returns a `final_state`.
+    """
+    merged: dict[str, Any] = {}
+    if isinstance(existing_diagnostics, dict):
+        merged.update(existing_diagnostics)
+    if isinstance(final_state, dict) and isinstance(final_state.get("execution_diagnostics"), dict):
+        for k, v in final_state["execution_diagnostics"].items():
+            if v is not None:
+                merged[k] = v
+
+    if rate_limiter is not None:
+        final_rl = rate_limiter.finalize_task_metrics(task_id)
+        if isinstance(final_rl, dict) and final_rl.get("providers"):
+            merged["rate_limiter"] = final_rl
+
+    merged["schema_version"] = "1.0"
+    stop_reason_val = str(
+        (final_state or {}).get("stop_reason")
+        or (merged.get("terminal") or {}).get("stop_reason")
+        or ("cancelled" if final_status == "cancelled" else ("search_failed" if final_status == "failed" else ""))
+    )
+    research_outcome_val = str(
+        (final_state or {}).get("research_outcome")
+        or (merged.get("terminal") or {}).get("research_outcome")
+        or (final_status if final_status in {"cancelled", "failed"} else "")
+    )
+    completion_summary_val = str(
+        (final_state or {}).get("completion_summary")
+        or (merged.get("terminal") or {}).get("completion_summary")
+        or failure_msg
+        or ""
+    )
+    merged["terminal"] = {
+        "execution_status": final_status,
+        "stop_reason": stop_reason_val,
+        "research_outcome": research_outcome_val,
+        "completion_summary": completion_summary_val[:400],
+        "duration_ms": duration_ms,
+    }
+    prev_exec = dict(merged.get("execution") or {})
+    merged["execution"] = {
+        **prev_exec,
+        "stage": final_status,
+        "cancelled": final_status == "cancelled",
+        "partial": bool(
+            final_status == "cancelled"
+            or (merged.get("search") or {}).get("partial_execution")
+            or (merged.get("source_collection") or {}).get("partial_acquisition")
+            or prev_exec.get("partial")
+        ),
+    }
+    return merged
+
+
 def _persist_terminal_state(
     *,
     task_id: str,
@@ -613,6 +680,7 @@ def _persist_terminal_state(
     failure_msg: str | None,
     duration_ms: int,
     final_state: dict[str, Any] | None,
+    finalized_diagnostics: dict[str, Any] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Commit task, execution, sources, findings, session, and report DB rows FIRST.
 
@@ -635,11 +703,19 @@ def _persist_terminal_state(
             return None, None
 
         execution = db.get(TaskExecution, execution_id) if execution_id else None
-        exec_diag: dict[str, Any] = {}
+        existing_meta_diag = (
+            dict(task.metadata_json["execution_diagnostics"])
+            if isinstance((task.metadata_json or {}).get("execution_diagnostics"), dict)
+            else {}
+        )
+        exec_diag: dict[str, Any] = dict(existing_meta_diag)
         if final_state is not None and isinstance(final_state.get("execution_diagnostics"), dict):
-            exec_diag = dict(final_state["execution_diagnostics"])
-        if not exec_diag and isinstance((task.metadata_json or {}).get("execution_diagnostics"), dict):
-            exec_diag = dict(task.metadata_json["execution_diagnostics"])
+            exec_diag.update(dict(final_state["execution_diagnostics"]))
+        if isinstance(finalized_diagnostics, dict):
+            for k, v in finalized_diagnostics.items():
+                if v is not None:
+                    exec_diag[k] = v
+        exec_diag["schema_version"] = "1.0"
         stop_reason_val = str(
             (final_state or {}).get("stop_reason")
             or (exec_diag.get("terminal") or {}).get("stop_reason")
@@ -1147,14 +1223,21 @@ async def _execute_research_task(
     finally:
         if acquired:
             research_sem.release()
-        final_limiter_diag = execution_manager.get_rate_limiter().finalize_task_metrics(task_id)
-        if final_state is not None and final_limiter_diag.get("providers"):
-            merged_diag = dict(final_state.get("execution_diagnostics") or {})
-            merged_diag["schema_version"] = "1.0"
-            merged_diag["rate_limiter"] = final_limiter_diag
-            final_state["execution_diagnostics"] = merged_diag
 
     duration_ms = int((time.perf_counter() - start_ts) * 1000)
+
+    # P7.2-AUD-01: Finalize task-scoped rate-limiter metrics and merge into authoritative
+    # diagnostics envelope EVEN when direct cancellation leaves `final_state` as None.
+    finalized_diagnostics = finalize_execution_diagnostics(
+        task_id=task_id,
+        final_status=final_status,
+        duration_ms=duration_ms,
+        final_state=final_state,
+        failure_msg=failure_msg,
+        rate_limiter=execution_manager.get_rate_limiter(),
+    )
+    if final_state is not None:
+        final_state["execution_diagnostics"] = finalized_diagnostics
 
     # Shield final DB persistence so cancellation never leaves a task stuck in `running`
     persist_task = asyncio.ensure_future(
@@ -1168,6 +1251,7 @@ async def _execute_research_task(
             failure_msg=failure_msg,
             duration_ms=duration_ms,
             final_state=final_state,
+            finalized_diagnostics=finalized_diagnostics,
         )
     )
     report_id: str | None = None
@@ -1200,9 +1284,9 @@ async def _execute_research_task(
             "duration_ms": duration_ms,
             "report_id": report_id,
             "status": final_status,
-            "stop_reason": (final_state or {}).get("stop_reason"),
-            "research_outcome": (final_state or {}).get("research_outcome"),
-            "execution_diagnostics": (final_state or {}).get("execution_diagnostics") or {},
+            "stop_reason": finalized_diagnostics["terminal"].get("stop_reason"),
+            "research_outcome": finalized_diagnostics["terminal"].get("research_outcome"),
+            "execution_diagnostics": finalized_diagnostics,
         },
     )
 
