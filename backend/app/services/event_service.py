@@ -4,38 +4,59 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.core.logging import get_logger
-from app.db.models import AuditRecord, ExecutionEvent
+from app.db.models import AuditRecord, ExecutionEvent, TaskEventSequence
 from app.db.session import db_session
 
 logger = get_logger(__name__)
 
-_SEQ_LOCK = threading.Lock()
-_TASK_EVENT_SEQ: dict[str, int] = {}
-_MAX_SEQ_TASKS = 512
-
 
 def _next_task_event_seq(db: Any, task_id: str) -> int:
-    """Return a monotonic per-task event sequence number (zero-migration ordering metadata)."""
-    with _SEQ_LOCK:
-        if task_id not in _TASK_EVENT_SEQ:
-            if len(_TASK_EVENT_SEQ) >= _MAX_SEQ_TASKS:
-                _TASK_EVENT_SEQ.pop(next(iter(_TASK_EVENT_SEQ)), None)
-            existing_count = int(
-                db.execute(
-                    select(func.count(ExecutionEvent.id)).where(ExecutionEvent.task_id == task_id)
-                ).scalar_one()
+    """Allocate a strictly monotonic per-task event_seq atomically in the database.
+
+    Uses `INSERT ... ON CONFLICT (task_id) DO UPDATE SET last_seq = last_seq + 1
+    RETURNING last_seq` on both PostgreSQL and SQLite (3.35+), guaranteeing uniqueness
+    and monotonicity across multiple processes and restarts with zero in-memory state.
+    On first insert for a legacy task, seeds from existing `execution_events` count.
+    """
+    existing_count = int(
+        db.execute(
+            select(func.count(ExecutionEvent.id)).where(ExecutionEvent.task_id == task_id)
+        ).scalar_one()
+    )
+    initial_seq = existing_count + 1
+    dialect_name = db.bind.dialect.name if db.bind is not None else "sqlite"
+
+    if dialect_name == "postgresql":
+        stmt = (
+            pg_insert(TaskEventSequence)
+            .values(task_id=task_id, last_seq=initial_seq)
+            .on_conflict_do_update(
+                index_elements=[TaskEventSequence.task_id],
+                set_={"last_seq": TaskEventSequence.last_seq + 1},
             )
-            _TASK_EVENT_SEQ[task_id] = existing_count
-        _TASK_EVENT_SEQ[task_id] += 1
-        return _TASK_EVENT_SEQ[task_id]
+            .returning(TaskEventSequence.last_seq)
+        )
+        return int(db.execute(stmt).scalar_one())
+
+    stmt_sqlite = (
+        sqlite_insert(TaskEventSequence)
+        .values(task_id=task_id, last_seq=initial_seq)
+        .on_conflict_do_update(
+            index_elements=[TaskEventSequence.task_id],
+            set_={"last_seq": TaskEventSequence.last_seq + 1},
+        )
+        .returning(TaskEventSequence.last_seq)
+    )
+    return int(db.execute(stmt_sqlite).scalar_one())
 
 
 @dataclass(slots=True)

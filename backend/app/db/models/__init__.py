@@ -1,6 +1,6 @@
 """Database ORM model exports."""
 
-from app.db.models.activity import AuditRecord, ExecutionEvent
+from app.db.models.activity import AuditRecord, ExecutionEvent, TaskEventSequence
 from app.db.models.agent import Agent, AgentConfiguration
 from app.db.models.checkpoint import LangGraphCheckpoint, LangGraphCheckpointWrite
 from app.db.models.config import ApplicationSetting, ModelConfiguration
@@ -29,5 +29,6 @@ __all__ = [
     "ResearchSession",
     "ResearchSource",
     "ResearchTask",
+    "TaskEventSequence",
     "TaskExecution",
 ]

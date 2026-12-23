@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, UUIDPrimaryKeyMixin, utc_now
@@ -56,3 +56,17 @@ class AuditRecord(UUIDPrimaryKeyMixin, Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, nullable=False
     )
+
+
+class TaskEventSequence(Base):
+    """Database-coordinated monotonic per-task event sequence counter."""
+
+    __tablename__ = "task_event_sequences"
+
+    task_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("research_tasks.id", ondelete="CASCADE"),
+        primary_key=True,
+        nullable=False,
+    )
+    last_seq: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

@@ -682,25 +682,55 @@ def _persist_terminal_state(
     final_state: dict[str, Any] | None,
     finalized_diagnostics: dict[str, Any] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
+    """Backward-compatible wrapper returning `(report_id, pending_file_payload)`."""
+    report_id, file_payload, _ = _persist_terminal_state_with_diagnostics(
+        task_id=task_id,
+        execution_id=execution_id,
+        thread_id=thread_id,
+        provider_name=provider_name,
+        final_status=final_status,
+        failure_msg=failure_msg,
+        duration_ms=duration_ms,
+        final_state=final_state,
+        finalized_diagnostics=finalized_diagnostics,
+    )
+    return report_id, file_payload
+
+
+def _persist_terminal_state_with_diagnostics(
+    *,
+    task_id: str,
+    execution_id: str | None,
+    thread_id: str | None,
+    provider_name: str,
+    final_status: str,
+    failure_msg: str | None,
+    duration_ms: int,
+    final_state: dict[str, Any] | None,
+    finalized_diagnostics: dict[str, Any] | None = None,
+) -> tuple[str | None, dict[str, Any] | None, dict[str, Any]]:
     """Commit task, execution, sources, findings, session, and report DB rows FIRST.
 
-    Returns `(report_id, pending_file_payload)`. Report files are intentionally written
-    only AFTER this DB commit succeeds, avoiding orphaned files on commit rollback.
+    Returns `(report_id, pending_file_payload, authoritative_diagnostics)`.
+    The returned `authoritative_diagnostics` is guaranteed identical to what was
+    persisted in `ResearchTask.metadata_json["execution_diagnostics"]` so terminal
+    SSE delivery never diverges from the stored snapshot.
     """
     report_id: str | None = None
     file_payload: dict[str, Any] | None = None
+    authoritative_diag: dict[str, Any] = dict(finalized_diagnostics or {})
     now = datetime.now(UTC)
 
     with db_session() as db:
         repo = TaskRepository(db)
         task = repo.get(task_id)
         if task is None:
-            return None, None
+            return None, None, authoritative_diag
 
         # Idempotent terminal guard: never overwrite an already-cancelled task on a race
         if task.status == "cancelled" and final_status != "cancelled":
             recompute_agent_status(db, task.agent_id)
-            return None, None
+            return None, None, task.execution_diagnostics
 
         execution = db.get(TaskExecution, execution_id) if execution_id else None
         existing_meta_diag = (
@@ -899,8 +929,9 @@ def _persist_terminal_state(
             execution.finished_at = now
 
         recompute_agent_status(db, task.agent_id)
+        authoritative_diag = dict(exec_diag)
 
-    return report_id, file_payload
+    return report_id, file_payload, authoritative_diag
 
 
 def _persist_report_files_after_commit(
@@ -1242,7 +1273,7 @@ async def _execute_research_task(
     # Shield final DB persistence so cancellation never leaves a task stuck in `running`
     persist_task = asyncio.ensure_future(
         asyncio.to_thread(
-            _persist_terminal_state,
+            _persist_terminal_state_with_diagnostics,
             task_id=task_id,
             execution_id=execution_id,
             thread_id=thread_id,
@@ -1256,10 +1287,11 @@ async def _execute_research_task(
     )
     report_id: str | None = None
     file_payload: dict[str, Any] | None = None
+    authoritative_diagnostics: dict[str, Any] = finalized_diagnostics
     try:
-        report_id, file_payload = await asyncio.shield(persist_task)
+        report_id, file_payload, authoritative_diagnostics = await asyncio.shield(persist_task)
     except asyncio.CancelledError:
-        report_id, file_payload = await persist_task
+        report_id, file_payload, authoritative_diagnostics = await persist_task
 
     if file_payload is not None:
         await asyncio.to_thread(
@@ -1284,9 +1316,9 @@ async def _execute_research_task(
             "duration_ms": duration_ms,
             "report_id": report_id,
             "status": final_status,
-            "stop_reason": finalized_diagnostics["terminal"].get("stop_reason"),
-            "research_outcome": finalized_diagnostics["terminal"].get("research_outcome"),
-            "execution_diagnostics": finalized_diagnostics,
+            "stop_reason": (authoritative_diagnostics.get("terminal") or {}).get("stop_reason"),
+            "research_outcome": (authoritative_diagnostics.get("terminal") or {}).get("research_outcome"),
+            "execution_diagnostics": authoritative_diagnostics,
         },
     )
 
