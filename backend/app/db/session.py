@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Any
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -22,12 +23,26 @@ def create_db_engine(database_url: str | None = None) -> Engine:
         "future": True,
     }
     if url.startswith("sqlite"):
-        kwargs["connect_args"] = {"check_same_thread": False}
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
     else:
         kwargs["pool_size"] = 10
         kwargs["max_overflow"] = 10
         kwargs["pool_recycle"] = 1800
-    return create_engine(url, **kwargs)
+    engine = create_engine(url, **kwargs)
+    if url.startswith("sqlite"):
+        is_memory = url in {"sqlite://", "sqlite:///:memory:"}
+
+        @event.listens_for(engine, "connect")
+        def _configure_sqlite(dbapi_conn: Any, _conn_record: Any) -> None:
+            cursor = dbapi_conn.cursor()
+            try:
+                cursor.execute("PRAGMA busy_timeout=30000")
+                if not is_memory:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+            finally:
+                cursor.close()
+
+    return engine
 
 
 def init_engine(database_url: str | None = None) -> Engine:

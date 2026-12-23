@@ -145,3 +145,73 @@ def test_pg_transaction_rollback_preserves_prior_state(pg_engine: Any) -> None:
         reloaded = db.get(ResearchTask, tid)
         assert reloaded is not None
         assert reloaded.status == "pending"
+
+
+def _pg_mp_worker(pg_url: str, task_id: str, count: int, barrier: Any, out_q: Any) -> None:
+    import os
+
+    from app.core.config import reset_settings_cache
+
+    os.environ["DATABASE_URL"] = pg_url
+    reset_settings_cache()
+    dispose_engine()
+    init_engine(pg_url)
+    seqs: list[int] = []
+    err: str | None = None
+    try:
+        barrier.wait(timeout=20)
+        for i in range(count):
+            env = persist_event(
+                event_type="stage_progress",
+                stage="search",
+                message=f"pg-{os.getpid()}-{i}",
+                task_id=task_id,
+            )
+            if env is None or env.event_seq is None:
+                raise RuntimeError("persist_event failed on PostgreSQL")
+            seqs.append(env.event_seq)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+    finally:
+        dispose_engine()
+        reset_settings_cache()
+    out_q.put({"pid": os.getpid(), "seqs": seqs, "error": err})
+
+
+def test_pg_four_process_concurrent_event_sequencing(pg_engine: Any) -> None:
+    import multiprocessing as mp
+
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG 4-process seq test", auto_start=False)
+        ).id
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(4)
+    out_q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_pg_mp_worker, args=(PG_URL, tid, 4, barrier, out_q))
+        for _ in range(4)
+    ]
+    for p in procs:
+        p.start()
+    results = [out_q.get(timeout=30) for _ in procs]
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+    assert all(r["error"] is None for r in results), results
+    all_seqs = sorted(s for r in results for s in r["seqs"])
+    assert all_seqs == list(range(1, 17))
+
+
+def test_pg_alembic_upgrade_head(pg_engine: Any) -> None:
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+
+    _assert_safe_isolated_pg_target(PG_URL)
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", PG_URL)
+    command.upgrade(cfg, "head")
+    with pg_engine.connect() as conn:
+        ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        assert ver == "b2d5f8a1c309"

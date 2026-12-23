@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -11,6 +13,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import OperationalError
 
 from app.core.logging import get_logger
 from app.db.models import AuditRecord, ExecutionEvent, TaskEventSequence
@@ -250,40 +253,55 @@ def persist_event(
     agent_id: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> EventEnvelope | None:
-    """Persist an ExecutionEvent in the database and return its SSE envelope."""
-    try:
-        with db_session() as db:
-            final_payload = dict(payload or {})
-            seq: int | None = None
-            if task_id:
-                seq = _next_task_event_seq(db, task_id)
-                final_payload["event_seq"] = seq
-            event = ExecutionEvent(
-                task_id=task_id,
-                agent_id=agent_id,
-                event_type=event_type,
-                stage=stage,
-                severity=severity,
-                message=message,
-                payload_json=final_payload,
-            )
-            db.add(event)
-            db.flush()
-            return EventEnvelope(
-                id=event.id,
-                task_id=event.task_id,
-                agent_id=event.agent_id,
-                event_type=event.event_type,
-                stage=event.stage,
-                severity=event.severity,
-                message=event.message,
-                payload_json=dict(event.payload_json or {}),
-                created_at=event.created_at.isoformat(),
-                event_seq=seq,
-            )
-    except Exception as exc:
-        logger.warning("event_persist_failed", error=str(exc), event_type=event_type)
-        return None
+    """Persist an ExecutionEvent in the database and return its SSE envelope.
+
+    Retries transiently locked SQLite transactions in fresh sessions up to 5 times
+    so concurrent OS processes do not silently drop events under write contention.
+    """
+    max_attempts = 5
+    for attempt in range(max_attempts):
+        try:
+            with db_session() as db:
+                final_payload = dict(payload or {})
+                seq: int | None = None
+                if task_id:
+                    seq = _next_task_event_seq(db, task_id)
+                    final_payload["event_seq"] = seq
+                event = ExecutionEvent(
+                    task_id=task_id,
+                    agent_id=agent_id,
+                    event_type=event_type,
+                    stage=stage,
+                    severity=severity,
+                    message=message,
+                    payload_json=final_payload,
+                )
+                db.add(event)
+                db.flush()
+                return EventEnvelope(
+                    id=event.id,
+                    task_id=event.task_id,
+                    agent_id=event.agent_id,
+                    event_type=event.event_type,
+                    stage=event.stage,
+                    severity=event.severity,
+                    message=event.message,
+                    payload_json=dict(event.payload_json or {}),
+                    created_at=event.created_at.isoformat(),
+                    event_seq=seq,
+                )
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            is_transient_lock = "database is locked" in msg or "database is busy" in msg
+            if is_transient_lock and attempt < max_attempts - 1:
+                time.sleep(0.01 * (2**attempt) + random.uniform(0.0, 0.015))
+                continue
+            logger.warning("event_persist_failed", error=str(exc), event_type=event_type)
+            return None
+        except Exception as exc:
+            logger.warning("event_persist_failed", error=str(exc), event_type=event_type)
+            return None
+    return None
 
 
 async def emit_and_persist_event(
