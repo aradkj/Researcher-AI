@@ -1,40 +1,51 @@
-"""Environment-gated PostgreSQL 16 integration tests for Phase 7.0.2 / 7.0.3.
+"""Live PostgreSQL integration, migration & OS-level multiprocessing tests (Phase 7.0.2–7.0.7).
 
 Fail-closed safety: refuses to run if `TEST_POSTGRES_URL` matches `DATABASE_URL`
 or does not target a database name containing `test`.
 
-Set `TEST_POSTGRES_URL` to an ISOLATED PostgreSQL test database URL (never production):
-
-    $env:TEST_POSTGRES_URL = "postgresql+psycopg://user:pass@127.0.0.1:5432/researcher_test"
-    pytest tests/test_phase7_0_2_postgres_integration.py -v
+Uses two isolated databases when configured:
+- `TEST_POSTGRES_URL`: ordinary PG integration, rollback, terminal snapshot & multiprocessing.
+- `TEST_POSTGRES_MIGRATION_URL`: genuinely EMPTY DB for Alembic migration certification
+  (falls back to `TEST_POSTGRES_URL` only if unset).
 """
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import os
 from collections.abc import Generator
 from typing import Any
 from urllib.parse import urlparse
 
 import pytest
+from app.core.config import reset_settings_cache
 from app.db.base import Base
-from app.db.models import ExecutionEvent, ResearchSession, ResearchTask
+from app.db.models import ExecutionEvent, ResearchSession, ResearchTask, TaskEventSequence
 from app.db.session import db_session, dispose_engine, init_engine
 from app.schemas.api import ResearchTaskCreateRequest, ResearchTaskDetailOut
-from app.services.event_service import persist_event
+from app.services.event_service import _load_replay_events, _next_task_event_seq, persist_event
 from app.services.research_service import (
     _persist_terminal_state,
+    _persist_terminal_state_with_diagnostics,
     create_research_task,
+    finalize_execution_diagnostics,
     request_task_cancellation_with_event,
 )
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import text
+from sqlalchemy.orm import sessionmaker
 
 PG_URL = os.getenv("TEST_POSTGRES_URL", "").strip()
+PG_MIGRATION_URL = os.getenv("TEST_POSTGRES_MIGRATION_URL", "").strip() or PG_URL
 APP_DB_URL = os.getenv("DATABASE_URL", "").strip()
 
-pytestmark = pytest.mark.skipif(
-    not PG_URL,
-    reason="TEST_POSTGRES_URL not set; PostgreSQL integration tests require an isolated PG instance.",
-)
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.skipif(
+        not PG_URL,
+        reason="TEST_POSTGRES_URL not set; PostgreSQL integration tests require an isolated PG instance.",
+    ),
+]
 
 
 def _assert_safe_isolated_pg_target(url: str) -> None:
@@ -45,6 +56,105 @@ def _assert_safe_isolated_pg_target(url: str) -> None:
         raise RuntimeError(
             f"Refusing to run PG integration tests against non-test database '{db_name}'."
         )
+
+
+def _supervise_pg_workers(
+    procs: list[Any],
+    out_q: Any,
+    *,
+    timeout: float = 30.0,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    try:
+        for p in procs:
+            p.start()
+        for idx in range(len(procs)):
+            try:
+                results.append(out_q.get(timeout=timeout))
+            except Exception as exc:
+                status = [(p.pid, p.exitcode, p.is_alive()) for p in procs]
+                raise AssertionError(
+                    f"Timed out waiting for PG worker {idx + 1}/{len(procs)}: {exc}; workers={status}"
+                ) from exc
+        for p in procs:
+            p.join(timeout=timeout)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+                raise AssertionError(f"PG worker PID {p.pid} did not exit within {timeout}s.")
+            assert p.exitcode == 0, f"PG worker PID {p.pid} exited with code {p.exitcode}"
+        return results
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+        out_q.close()
+        out_q.join_thread()
+
+
+def _pg_mp_worker(
+    pg_url: str,
+    task_id: str,
+    count: int,
+    barrier: Any | None,
+    out_q: Any,
+) -> None:
+    os.environ["DATABASE_URL"] = pg_url
+    reset_settings_cache()
+    dispose_engine()
+    init_engine(pg_url)
+    seqs: list[int] = []
+    err: str | None = None
+    try:
+        if barrier is not None:
+            barrier.wait(timeout=20)
+        for i in range(count):
+            env = persist_event(
+                event_type="stage_progress",
+                stage="search",
+                message=f"pg-{os.getpid()}-{i}",
+                task_id=task_id,
+            )
+            if env is None or env.event_seq is None:
+                raise RuntimeError("persist_event failed on PostgreSQL")
+            seqs.append(env.event_seq)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+    finally:
+        dispose_engine()
+        reset_settings_cache()
+    out_q.put({"pid": os.getpid(), "task_id": task_id, "seqs": seqs, "error": err})
+
+
+def _pg_rollback_worker(pg_url: str, task_id: str, out_q: Any) -> None:
+    from app.db.session import create_db_engine
+
+    eng = create_db_engine(pg_url)
+    allocated: int | None = None
+    rolled_back = False
+    err: str | None = None
+    try:
+        with sessionmaker(bind=eng, autoflush=False, autocommit=False)() as db:
+            allocated = _next_task_event_seq(db, task_id)
+            db.add(
+                ExecutionEvent(
+                    task_id=task_id,
+                    event_type="stage_progress",
+                    stage="search",
+                    severity="info",
+                    message="pg-rollback",
+                    payload_json={"event_seq": allocated},
+                )
+            )
+            db.flush()
+            db.rollback()
+            rolled_back = True
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"
+    finally:
+        eng.dispose()
+    out_q.put({"pid": os.getpid(), "allocated": allocated, "rolled_back": rolled_back, "error": err})
 
 
 @pytest.fixture()
@@ -64,20 +174,88 @@ def pg_empty_migration_engine() -> Generator[Any, None, None]:
 
     Refuses to run if application tables already exist (never calls `create_all`).
     """
-    from sqlalchemy import inspect as sa_inspect
-
-    _assert_safe_isolated_pg_target(PG_URL)
+    _assert_safe_isolated_pg_target(PG_MIGRATION_URL)
     dispose_engine()
-    engine = init_engine(PG_URL)
+    engine = init_engine(PG_MIGRATION_URL)
     existing = set(sa_inspect(engine).get_table_names())
-    forbidden = existing & {"research_tasks", "execution_events", "task_event_sequences", "alembic_version"}
+    forbidden = existing & {
+        "research_tasks",
+        "execution_events",
+        "task_event_sequences",
+        "alembic_version",
+    }
     if forbidden:
         dispose_engine()
         raise RuntimeError(
-            f"Migration certification requires a genuinely empty database; found existing tables: {sorted(forbidden)}"
+            f"Migration certification requires a genuinely empty database; "
+            f"found existing tables: {sorted(forbidden)}"
         )
     yield engine
     dispose_engine()
+
+
+# ---------------------------------------------------------------------------
+# Migration Certification (empty DB -> Alembic head)
+# ---------------------------------------------------------------------------
+
+
+def test_pg_alembic_upgrade_head_from_empty_db(pg_empty_migration_engine: Any) -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    _assert_safe_isolated_pg_target(PG_MIGRATION_URL)
+    cfg = Config("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", PG_MIGRATION_URL)
+    command.upgrade(cfg, "head")
+
+    insp = sa_inspect(pg_empty_migration_engine)
+    tables = set(insp.get_table_names())
+    expected_tables = {
+        "research_tasks",
+        "task_executions",
+        "research_sessions",
+        "execution_events",
+        "task_event_sequences",
+        "research_reports",
+        "research_sources",
+        "research_findings",
+        "agents",
+        "agent_configurations",
+        "application_settings",
+        "model_configurations",
+        "memory_records",
+        "langgraph_checkpoints",
+        "langgraph_checkpoint_writes",
+        "audit_records",
+    }
+    assert expected_tables.issubset(tables), f"Missing tables: {expected_tables - tables}"
+
+    cols = {c["name"] for c in insp.get_columns("task_event_sequences")}
+    assert cols == {"task_id", "last_seq"}
+    pk = insp.get_pk_constraint("task_event_sequences")
+    assert pk["constrained_columns"] == ["task_id"]
+    fks = insp.get_foreign_keys("task_event_sequences")
+    assert any(fk["referred_table"] == "research_tasks" for fk in fks)
+
+    with pg_empty_migration_engine.connect() as conn:
+        ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+        assert ver == "b2d5f8a1c309"
+
+    # Idempotent re-upgrade
+    command.upgrade(cfg, "head")
+
+    # Verify event persistence works against the Alembic-migrated schema
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="Post-migration PG smoke test", auto_start=False)
+        ).id
+    ev = persist_event(event_type="stage_progress", stage="intake", message="migrated", task_id=tid)
+    assert ev is not None and ev.event_seq == 1
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics, Cancellation, Sequencing & Rollback
+# ---------------------------------------------------------------------------
 
 
 def test_pg_diagnostics_json_roundtrip(pg_engine: Any) -> None:
@@ -121,6 +299,37 @@ def test_pg_diagnostics_json_roundtrip(pg_engine: Any) -> None:
         assert sess.state_snapshot_json["execution_diagnostics"]["schema_version"] == "1.0"
 
 
+def test_pg_terminal_snapshot_consistency_on_cancel(pg_engine: Any) -> None:
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG terminal snapshot cancel", auto_start=False)
+        ).id
+    finalized = finalize_execution_diagnostics(
+        task_id=tid,
+        final_status="cancelled",
+        duration_ms=75,
+        final_state=None,
+    )
+    _, _, auth_diag = _persist_terminal_state_with_diagnostics(
+        task_id=tid,
+        execution_id=None,
+        thread_id=f"pg-thr-{tid}",
+        provider_name="duckduckgo",
+        final_status="cancelled",
+        failure_msg=None,
+        duration_ms=75,
+        final_state=None,
+        finalized_diagnostics=finalized,
+    )
+    with db_session() as db:
+        task = db.get(ResearchTask, tid)
+        assert task is not None
+        assert task.status == "cancelled"
+        assert auth_diag == task.execution_diagnostics
+        detail = ResearchTaskDetailOut.model_validate(task)
+        assert auth_diag == detail.execution_diagnostics
+
+
 def test_pg_queued_cancellation_idempotency(pg_engine: Any) -> None:
     with db_session() as db:
         task = create_research_task(
@@ -142,16 +351,20 @@ def test_pg_queued_cancellation_idempotency(pg_engine: Any) -> None:
         assert sum(1 for e in events if e.event_type == "task_cancelled") == 1
 
 
-def test_pg_event_sequence_uniqueness_and_monotonicity(pg_engine: Any) -> None:
+def test_pg_event_sequence_uniqueness_and_replay(pg_engine: Any) -> None:
     with db_session() as db:
         tid = create_research_task(
             db, ResearchTaskCreateRequest(question="PG seq uniqueness test", auto_start=False)
         ).id
     e1 = persist_event(event_type="stage_progress", stage="intake", message="1", task_id=tid)
     e2 = persist_event(event_type="stage_progress", stage="search", message="2", task_id=tid)
-    assert e1 is not None and e2 is not None
-    assert e1.event_seq is not None and e2.event_seq is not None
-    assert e2.event_seq > e1.event_seq
+    e3 = persist_event(event_type="stage_progress", stage="synthesis", message="3", task_id=tid)
+    assert e1 is not None and e2 is not None and e3 is not None
+    assert (e1.event_seq, e2.event_seq, e3.event_seq) == (1, 2, 3)
+
+    replayed, found = _load_replay_events(e1.id, task_id=tid)
+    assert found is True
+    assert [e.event_seq for e in replayed] == [2, 3]
 
 
 def test_pg_transaction_rollback_preserves_prior_state(pg_engine: Any) -> None:
@@ -170,40 +383,31 @@ def test_pg_transaction_rollback_preserves_prior_state(pg_engine: Any) -> None:
         assert reloaded.status == "pending"
 
 
-def _pg_mp_worker(pg_url: str, task_id: str, count: int, barrier: Any, out_q: Any) -> None:
-    import os
+# ---------------------------------------------------------------------------
+# True OS-Level Multiprocessing on PostgreSQL (`spawn`)
+# ---------------------------------------------------------------------------
 
-    from app.core.config import reset_settings_cache
 
-    os.environ["DATABASE_URL"] = pg_url
-    reset_settings_cache()
-    dispose_engine()
-    init_engine(pg_url)
-    seqs: list[int] = []
-    err: str | None = None
-    try:
-        barrier.wait(timeout=20)
-        for i in range(count):
-            env = persist_event(
-                event_type="stage_progress",
-                stage="search",
-                message=f"pg-{os.getpid()}-{i}",
-                task_id=task_id,
-            )
-            if env is None or env.event_seq is None:
-                raise RuntimeError("persist_event failed on PostgreSQL")
-            seqs.append(env.event_seq)
-    except Exception as exc:
-        err = f"{type(exc).__name__}: {exc}"
-    finally:
-        dispose_engine()
-        reset_settings_cache()
-    out_q.put({"pid": os.getpid(), "seqs": seqs, "error": err})
+def test_pg_two_process_concurrent_event_sequencing(pg_engine: Any) -> None:
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG 2-process seq test", auto_start=False)
+        ).id
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    out_q = ctx.Queue()
+    procs = [
+        ctx.Process(target=_pg_mp_worker, args=(PG_URL, tid, 5, barrier, out_q))
+        for _ in range(2)
+    ]
+    results = _supervise_pg_workers(procs, out_q)
+    assert len({r["pid"] for r in results}) == 2
+    assert os.getpid() not in {r["pid"] for r in results}
+    assert all(r["error"] is None for r in results), results
+    assert sorted(s for r in results for s in r["seqs"]) == list(range(1, 11))
 
 
 def test_pg_four_process_concurrent_event_sequencing(pg_engine: Any) -> None:
-    import multiprocessing as mp
-
     with db_session() as db:
         tid = create_research_task(
             db, ResearchTaskCreateRequest(question="PG 4-process seq test", auto_start=False)
@@ -215,37 +419,62 @@ def test_pg_four_process_concurrent_event_sequencing(pg_engine: Any) -> None:
         ctx.Process(target=_pg_mp_worker, args=(PG_URL, tid, 4, barrier, out_q))
         for _ in range(4)
     ]
-    try:
-        for p in procs:
-            p.start()
-        results = [out_q.get(timeout=30) for _ in procs]
-        for p in procs:
-            p.join(timeout=30)
-            assert p.exitcode == 0, f"PG worker PID {p.pid} exited with code {p.exitcode}"
-    finally:
-        for p in procs:
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=5)
-        out_q.close()
-        out_q.join_thread()
+    results = _supervise_pg_workers(procs, out_q)
+    assert len({r["pid"] for r in results}) == 4
     assert all(r["error"] is None for r in results), results
-    all_seqs = sorted(s for r in results for s in r["seqs"])
-    assert all_seqs == list(range(1, 17))
+    assert sorted(s for r in results for s in r["seqs"]) == list(range(1, 17))
 
 
-def test_pg_alembic_upgrade_head(pg_empty_migration_engine: Any) -> None:
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import inspect as sa_inspect
-    from sqlalchemy import text
+def test_pg_four_process_two_tasks_independent_sequences(pg_engine: Any) -> None:
+    with db_session() as db:
+        tid1 = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG MP Task A", auto_start=False)
+        ).id
+        tid2 = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG MP Task B", auto_start=False)
+        ).id
+    ctx = mp.get_context("spawn")
+    barrier = ctx.Barrier(4)
+    out_q = ctx.Queue()
+    targets = [tid1, tid1, tid2, tid2]
+    procs = [
+        ctx.Process(target=_pg_mp_worker, args=(PG_URL, targets[i], 3, barrier, out_q))
+        for i in range(4)
+    ]
+    results = _supervise_pg_workers(procs, out_q)
+    assert all(r["error"] is None for r in results), results
+    assert sorted(s for r in results if r["task_id"] == tid1 for s in r["seqs"]) == [1, 2, 3, 4, 5, 6]
+    assert sorted(s for r in results if r["task_id"] == tid2 for s in r["seqs"]) == [1, 2, 3, 4, 5, 6]
 
-    _assert_safe_isolated_pg_target(PG_URL)
-    cfg = Config("alembic.ini")
-    cfg.set_main_option("sqlalchemy.url", PG_URL)
-    command.upgrade(cfg, "head")
-    tables = set(sa_inspect(pg_empty_migration_engine).get_table_names())
-    assert {"research_tasks", "execution_events", "task_event_sequences"}.issubset(tables)
-    with pg_empty_migration_engine.connect() as conn:
-        ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert ver == "b2d5f8a1c309"
+
+def test_pg_mp_process_restart_continuity(pg_engine: Any) -> None:
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG MP restart test", auto_start=False)
+        ).id
+    ctx = mp.get_context("spawn")
+    q1 = ctx.Queue()
+    r1 = _supervise_pg_workers([ctx.Process(target=_pg_mp_worker, args=(PG_URL, tid, 3, None, q1))], q1)[0]
+    assert r1["error"] is None and r1["seqs"] == [1, 2, 3]
+
+    q2 = ctx.Queue()
+    r2 = _supervise_pg_workers([ctx.Process(target=_pg_mp_worker, args=(PG_URL, tid, 3, None, q2))], q2)[0]
+    assert r2["error"] is None and r2["pid"] != r1["pid"] and r2["seqs"] == [4, 5, 6]
+
+
+def test_pg_mp_rollback_leaves_no_orphan_sequence(pg_engine: Any) -> None:
+    with db_session() as db:
+        tid = create_research_task(
+            db, ResearchTaskCreateRequest(question="PG MP rollback test", auto_start=False)
+        ).id
+    ctx = mp.get_context("spawn")
+    q1 = ctx.Queue()
+    rr = _supervise_pg_workers([ctx.Process(target=_pg_rollback_worker, args=(PG_URL, tid, q1))], q1)[0]
+    assert rr["error"] is None and rr["rolled_back"] is True and rr["allocated"] == 1
+
+    q2 = ctx.Queue()
+    rn = _supervise_pg_workers([ctx.Process(target=_pg_mp_worker, args=(PG_URL, tid, 2, None, q2))], q2)[0]
+    assert rn["error"] is None and rn["seqs"] == [1, 2]
+    with db_session() as db:
+        row = db.get(TaskEventSequence, tid)
+        assert row is not None and row.last_seq == 2
