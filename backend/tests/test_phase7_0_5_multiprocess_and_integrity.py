@@ -6,7 +6,7 @@ explicit barriers, bounded timeouts, exit-code checks, and collected exceptions.
 
 from __future__ import annotations
 
-import asyncio
+import inspect as py_inspect
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -36,7 +36,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import sessionmaker
 
 # ---------------------------------------------------------------------------
-# Top-level spawnable worker functions (required for Windows `spawn` context)
+# Top-level spawnable worker functions (required for Windows & Linux `spawn`)
 # ---------------------------------------------------------------------------
 
 
@@ -44,7 +44,7 @@ def _mp_emit_worker(
     db_url: str,
     task_id: str,
     count: int,
-    barrier: Any,
+    barrier: Any | None,
     out_q: Any,
     *,
     worker_label: str = "",
@@ -56,7 +56,8 @@ def _mp_emit_worker(
     seqs: list[int] = []
     err: str | None = None
     try:
-        barrier.wait(timeout=20)
+        if barrier is not None:
+            barrier.wait(timeout=20)
         for i in range(count):
             env = persist_event(
                 event_type="stage_progress",
@@ -74,6 +75,43 @@ def _mp_emit_worker(
         dispose_engine()
         reset_settings_cache()
     out_q.put({"pid": os.getpid(), "task_id": task_id, "seqs": seqs, "error": err})
+
+
+def _supervise_and_collect(
+    procs: list[Any],
+    out_q: Any,
+    *,
+    timeout: float = 30.0,
+) -> list[dict[str, Any]]:
+    """Supervise spawned workers with bounded join, exit-code checks, and queue cleanup."""
+    results: list[dict[str, Any]] = []
+    try:
+        for p in procs:
+            p.start()
+        for idx in range(len(procs)):
+            try:
+                results.append(out_q.get(timeout=timeout))
+            except Exception as exc:
+                status = [(p.pid, p.exitcode, p.is_alive()) for p in procs]
+                raise AssertionError(
+                    f"Timed out waiting for worker result {idx + 1}/{len(procs)}: "
+                    f"{type(exc).__name__}: {exc}; workers={status}"
+                ) from exc
+        for p in procs:
+            p.join(timeout=timeout)
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+                raise AssertionError(f"Worker PID {p.pid} did not exit within {timeout}s.")
+            assert p.exitcode == 0, f"Worker PID {p.pid} exited with code {p.exitcode}"
+        return results
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+        out_q.close()
+        out_q.join_thread()
 
 
 def _mp_rollback_worker(db_url: str, task_id: str, out_q: Any) -> None:
@@ -177,12 +215,7 @@ def test_p705_mp_same_task_unique_contiguous_sequences(
         )
         for i in range(num_procs)
     ]
-    for p in procs:
-        p.start()
-    results = [out_q.get(timeout=30) for _ in procs]
-    for p in procs:
-        p.join(timeout=30)
-        assert p.exitcode == 0
+    results = _supervise_and_collect(procs, out_q)
 
     pids = {r["pid"] for r in results}
     assert len(pids) == num_procs
@@ -219,12 +252,7 @@ def test_p705_mp_four_processes_two_tasks_independent_sequences(tmp_path: Path) 
         )
         for i in range(4)
     ]
-    for p in procs:
-        p.start()
-    results = [out_q.get(timeout=30) for _ in procs]
-    for p in procs:
-        p.join(timeout=30)
-        assert p.exitcode == 0
+    results = _supervise_and_collect(procs, out_q)
 
     assert all(r["error"] is None for r in results), results
     t1_seqs = sorted(s for r in results if r["task_id"] == tid1 for s in r["seqs"])
@@ -236,28 +264,25 @@ def test_p705_mp_four_processes_two_tasks_independent_sequences(tmp_path: Path) 
 def test_p705_mp_process_restart_continuity(tmp_path: Path) -> None:
     db_url, tid = _init_shared_sqlite_db(tmp_path, "mp_restart.db")
     ctx = mp.get_context("spawn")
-    out_q = ctx.Queue()
 
+    out_q1 = ctx.Queue()
     p1 = ctx.Process(
         target=_mp_emit_worker,
-        args=(db_url, tid, 3, ctx.Barrier(1), out_q),
+        args=(db_url, tid, 3, None, out_q1),
         kwargs={"worker_label": "gen1"},
     )
-    p1.start()
-    r1 = out_q.get(timeout=30)
-    p1.join(timeout=30)
-    assert p1.exitcode == 0
+    r1 = _supervise_and_collect([p1], out_q1)[0]
+    assert r1["error"] is None
     assert r1["seqs"] == [1, 2, 3]
 
+    out_q2 = ctx.Queue()
     p2 = ctx.Process(
         target=_mp_emit_worker,
-        args=(db_url, tid, 3, ctx.Barrier(1), out_q),
+        args=(db_url, tid, 3, None, out_q2),
         kwargs={"worker_label": "gen2"},
     )
-    p2.start()
-    r2 = out_q.get(timeout=30)
-    p2.join(timeout=30)
-    assert p2.exitcode == 0
+    r2 = _supervise_and_collect([p2], out_q2)[0]
+    assert r2["error"] is None
     assert r2["pid"] != r1["pid"]
     assert r2["seqs"] == [4, 5, 6]
 
@@ -291,12 +316,7 @@ def test_p705_mp_concurrent_legacy_seeding_four_processes(tmp_path: Path) -> Non
         )
         for i in range(4)
     ]
-    for p in procs:
-        p.start()
-    results = [out_q.get(timeout=30) for _ in procs]
-    for p in procs:
-        p.join(timeout=30)
-        assert p.exitcode == 0
+    results = _supervise_and_collect(procs, out_q)
 
     assert all(r["error"] is None for r in results), results
     all_seqs = sorted(s for r in results for s in r["seqs"])
@@ -306,27 +326,23 @@ def test_p705_mp_concurrent_legacy_seeding_four_processes(tmp_path: Path) -> Non
 def test_p705_mp_rollback_leaves_no_orphan_sequence(tmp_path: Path) -> None:
     db_url, tid = _init_shared_sqlite_db(tmp_path, "mp_rollback.db")
     ctx = mp.get_context("spawn")
-    out_q = ctx.Queue()
 
-    pr = ctx.Process(target=_mp_rollback_worker, args=(db_url, tid, out_q))
-    pr.start()
-    rr = out_q.get(timeout=30)
-    pr.join(timeout=30)
-    assert pr.exitcode == 0
+    out_q1 = ctx.Queue()
+    pr = ctx.Process(target=_mp_rollback_worker, args=(db_url, tid, out_q1))
+    rr = _supervise_and_collect([pr], out_q1)[0]
     assert rr["error"] is None
     assert rr["rolled_back"] is True
     assert rr["allocated"] == 1
 
-    # Next fresh process cleanly gets sequence 1
+    # Next fresh process cleanly gets sequence 1 (no Barrier needed for single worker)
+    out_q2 = ctx.Queue()
     p_next = ctx.Process(
         target=_mp_emit_worker,
-        args=(db_url, tid, 2, ctx.Barrier(1), out_q),
+        args=(db_url, tid, 2, None, out_q2),
         kwargs={"worker_label": "after_rb"},
     )
-    p_next.start()
-    rn = out_q.get(timeout=30)
-    p_next.join(timeout=30)
-    assert p_next.exitcode == 0
+    rn = _supervise_and_collect([p_next], out_q2)[0]
+    assert rn["error"] is None
     assert rn["seqs"] == [1, 2]
 
 
@@ -341,13 +357,11 @@ def test_p705_mp_abrupt_worker_exit_does_not_corrupt_sequence(tmp_path: Path) ->
     out_q = ctx.Queue()
     p_ok = ctx.Process(
         target=_mp_emit_worker,
-        args=(db_url, tid, 2, ctx.Barrier(1), out_q),
+        args=(db_url, tid, 2, None, out_q),
         kwargs={"worker_label": "recovered"},
     )
-    p_ok.start()
-    rok = out_q.get(timeout=30)
-    p_ok.join(timeout=30)
-    assert p_ok.exitcode == 0
+    rok = _supervise_and_collect([p_ok], out_q)[0]
+    assert rok["error"] is None
     assert rok["seqs"] == [1, 2]
 
 
@@ -526,4 +540,4 @@ def test_p705_repeated_terminalization_cannot_overwrite_cancelled(isolated_env: 
             .count()
         )
         assert cancel_events == 1
-        assert asyncio.iscoroutinefunction(emit_and_persist_event)
+        assert py_inspect.iscoroutinefunction(emit_and_persist_event)

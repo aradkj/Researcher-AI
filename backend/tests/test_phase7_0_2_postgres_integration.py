@@ -49,10 +49,33 @@ def _assert_safe_isolated_pg_target(url: str) -> None:
 
 @pytest.fixture()
 def pg_engine() -> Generator[Any, None, None]:
+    """Isolated PostgreSQL integration fixture (for CRUD, sequencing, rollback, concurrency)."""
     _assert_safe_isolated_pg_target(PG_URL)
     dispose_engine()
     engine = init_engine(PG_URL)
     Base.metadata.create_all(bind=engine)
+    yield engine
+    dispose_engine()
+
+
+@pytest.fixture()
+def pg_empty_migration_engine() -> Generator[Any, None, None]:
+    """Genuinely EMPTY isolated PostgreSQL fixture for Alembic migration certification.
+
+    Refuses to run if application tables already exist (never calls `create_all`).
+    """
+    from sqlalchemy import inspect as sa_inspect
+
+    _assert_safe_isolated_pg_target(PG_URL)
+    dispose_engine()
+    engine = init_engine(PG_URL)
+    existing = set(sa_inspect(engine).get_table_names())
+    forbidden = existing & {"research_tasks", "execution_events", "task_event_sequences", "alembic_version"}
+    if forbidden:
+        dispose_engine()
+        raise RuntimeError(
+            f"Migration certification requires a genuinely empty database; found existing tables: {sorted(forbidden)}"
+        )
     yield engine
     dispose_engine()
 
@@ -192,26 +215,37 @@ def test_pg_four_process_concurrent_event_sequencing(pg_engine: Any) -> None:
         ctx.Process(target=_pg_mp_worker, args=(PG_URL, tid, 4, barrier, out_q))
         for _ in range(4)
     ]
-    for p in procs:
-        p.start()
-    results = [out_q.get(timeout=30) for _ in procs]
-    for p in procs:
-        p.join(timeout=30)
-        assert p.exitcode == 0
+    try:
+        for p in procs:
+            p.start()
+        results = [out_q.get(timeout=30) for _ in procs]
+        for p in procs:
+            p.join(timeout=30)
+            assert p.exitcode == 0, f"PG worker PID {p.pid} exited with code {p.exitcode}"
+    finally:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+                p.join(timeout=5)
+        out_q.close()
+        out_q.join_thread()
     assert all(r["error"] is None for r in results), results
     all_seqs = sorted(s for r in results for s in r["seqs"])
     assert all_seqs == list(range(1, 17))
 
 
-def test_pg_alembic_upgrade_head(pg_engine: Any) -> None:
+def test_pg_alembic_upgrade_head(pg_empty_migration_engine: Any) -> None:
     from alembic import command
     from alembic.config import Config
+    from sqlalchemy import inspect as sa_inspect
     from sqlalchemy import text
 
     _assert_safe_isolated_pg_target(PG_URL)
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", PG_URL)
     command.upgrade(cfg, "head")
-    with pg_engine.connect() as conn:
+    tables = set(sa_inspect(pg_empty_migration_engine).get_table_names())
+    assert {"research_tasks", "execution_events", "task_event_sequences"}.issubset(tables)
+    with pg_empty_migration_engine.connect() as conn:
         ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
         assert ver == "b2d5f8a1c309"
