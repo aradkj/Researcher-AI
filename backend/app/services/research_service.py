@@ -34,9 +34,15 @@ from app.db.models import (
 from app.db.repositories.repositories import AgentRepository, ReportRepository, TaskRepository
 from app.db.session import db_session
 from app.integrations.ollama.client import OllamaClient
-from app.integrations.search.providers import build_search_provider
+from app.integrations.search.providers import ProviderRateLimiter, build_search_provider
 from app.schemas.api import ResearchTaskCreateRequest
-from app.services.event_service import emit_and_persist_event, record_audit
+from app.services.event_service import (
+    EventEnvelope,
+    emit_and_persist_event,
+    event_broker,
+    persist_event,
+    record_audit,
+)
 from app.services.report_service import delete_report_files_safely, write_report_files
 from app.services.settings_service import get_effective_runtime_config
 
@@ -72,6 +78,16 @@ class ResearchExecutionManager:
         self._research_limit: int = 1
         self._fetch_semaphore: asyncio.Semaphore | None = None
         self._fetch_limit: int = 3
+        self._rate_limiter: ProviderRateLimiter = ProviderRateLimiter(
+            max_concurrency=2,
+            min_interval_seconds=0.0,
+            max_waiters=32,
+            max_wait_seconds=30.0,
+        )
+
+    def get_rate_limiter(self) -> ProviderRateLimiter:
+        """Return the process-wide shared search provider rate limiter."""
+        return self._rate_limiter
 
     def _ensure_loop_semaphores(self, *, research_limit: int, fetch_limit: int) -> tuple[asyncio.Semaphore, asyncio.Semaphore]:
         if research_limit < 1 or research_limit > 16:
@@ -140,6 +156,7 @@ class ResearchExecutionManager:
         self._loop = None
         self._research_semaphore = None
         self._fetch_semaphore = None
+        self._rate_limiter.reset()
 
     def reset_for_tests(self) -> None:
         """Clear in-memory handles and semaphores between isolated tests."""
@@ -150,6 +167,7 @@ class ResearchExecutionManager:
         self._fetch_semaphore = None
         self._research_limit = 1
         self._fetch_limit = 3
+        self._rate_limiter.reset()
 
 
 execution_manager = ResearchExecutionManager()
@@ -460,6 +478,17 @@ def prepare_task_for_resume(db: Session, task_id: str) -> tuple[ResearchTask, st
 
 def request_task_cancellation(db: Session, task_id: str) -> ResearchTask:
     """Signal and actively cancel a queued or running task."""
+    task, _ = request_task_cancellation_with_event(db, task_id)
+    return task
+
+
+def request_task_cancellation_with_event(
+    db: Session,
+    task_id: str,
+    *,
+    publish_live: bool = True,
+) -> tuple[ResearchTask, EventEnvelope | None]:
+    """Signal and actively cancel a queued or running task, emitting terminal event for queued cancels."""
     repo = TaskRepository(db)
     task = repo.get(task_id)
     if task is None:
@@ -467,18 +496,55 @@ def request_task_cancellation(db: Session, task_id: str) -> ResearchTask:
     if task.status in TERMINAL_TASK_STATUSES:
         # Idempotent cancellation for already-cancelled tasks
         if task.status == "cancelled":
-            return task
+            return task, None
         raise ConflictError(f"Task '{task_id}' is already in terminal state '{task.status}'.")
 
     task.cancel_requested = True
+    queued_cancelled = False
     handle = execution_manager.mark_cancelled(task_id)
     if handle is None and task.status in {"pending", "queued"}:
         task.status = "cancelled"
         task.current_stage = "cancelled"
         task.completed_at = datetime.now(UTC)
+        meta = dict(task.metadata_json or {})
+        existing_diag = dict(meta.get("execution_diagnostics") or {})
+        existing_diag["terminal"] = {
+            "execution_status": "cancelled",
+            "stop_reason": "cancelled",
+            "research_outcome": "cancelled",
+            "completion_summary": "Research task was cancelled before execution began.",
+        }
+        meta["execution_diagnostics"] = existing_diag
+        meta["stop_reason"] = "cancelled"
+        meta["research_outcome"] = "cancelled"
+        task.metadata_json = meta
         recompute_agent_status(db, task.agent_id)
+        queued_cancelled = True
     db.commit()
     db.refresh(task)
+
+    envelope: EventEnvelope | None = None
+    if queued_cancelled:
+        envelope = persist_event(
+            event_type="task_cancelled",
+            stage="cancelled",
+            severity="warning",
+            message="Task cancelled while queued.",
+            task_id=task.id,
+            agent_id=task.agent_id,
+            payload={
+                "status": "cancelled",
+                "stop_reason": "cancelled",
+                "research_outcome": "cancelled",
+                "execution_diagnostics": task.execution_diagnostics,
+            },
+        )
+        if envelope is not None and publish_live:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(event_broker.publish(envelope))
+            except RuntimeError:
+                pass
 
     if handle is not None:
         handle.cancel()
@@ -488,7 +554,7 @@ def request_task_cancellation(db: Session, task_id: str) -> ResearchTask:
         resource_type="research_task",
         resource_id=task.id,
     )
-    return task
+    return task, envelope
 
 
 def delete_task_with_cleanup(db: Session, task_id: str) -> dict[str, Any]:
@@ -563,7 +629,40 @@ def _persist_terminal_state(
         if task is None:
             return None, None
 
+        # Idempotent terminal guard: never overwrite an already-cancelled task on a race
+        if task.status == "cancelled" and final_status != "cancelled":
+            recompute_agent_status(db, task.agent_id)
+            return None, None
+
         execution = db.get(TaskExecution, execution_id) if execution_id else None
+        exec_diag: dict[str, Any] = {}
+        if final_state is not None and isinstance(final_state.get("execution_diagnostics"), dict):
+            exec_diag = dict(final_state["execution_diagnostics"])
+        if not exec_diag and isinstance((task.metadata_json or {}).get("execution_diagnostics"), dict):
+            exec_diag = dict(task.metadata_json["execution_diagnostics"])
+        stop_reason_val = str(
+            (final_state or {}).get("stop_reason")
+            or (exec_diag.get("terminal") or {}).get("stop_reason")
+            or ("cancelled" if final_status == "cancelled" else ("search_failed" if final_status == "failed" else ""))
+        )
+        research_outcome_val = str(
+            (final_state or {}).get("research_outcome")
+            or (exec_diag.get("terminal") or {}).get("research_outcome")
+            or (final_status if final_status in {"cancelled", "failed"} else "")
+        )
+        completion_summary_val = str(
+            (final_state or {}).get("completion_summary")
+            or (exec_diag.get("terminal") or {}).get("completion_summary")
+            or failure_msg
+            or ""
+        )
+        exec_diag["terminal"] = {
+            "execution_status": final_status,
+            "stop_reason": stop_reason_val,
+            "research_outcome": research_outcome_val,
+            "completion_summary": completion_summary_val[:400],
+            "duration_ms": duration_ms,
+        }
 
         if final_state is not None and thread_id is not None:
             sources_list = list(final_state.get("sources") or [])
@@ -648,6 +747,9 @@ def _persist_terminal_state(
                     "duplicate_findings_removed": int(final_state.get("duplicate_findings_removed", 0)),
                     "truncated_sources_count": int(final_state.get("truncated_sources_count", 0)),
                     "extraction_failures": list(final_state.get("extraction_failures") or []),
+                    "stop_reason": stop_reason_val,
+                    "research_outcome": research_outcome_val,
+                    "execution_diagnostics": exec_diag,
                 },
                 iteration_count=int(final_state.get("iteration", 0)),
             )
@@ -701,6 +803,13 @@ def _persist_terminal_state(
                 execution.findings_extracted = len(findings_list)
                 execution.stage_reached = str(final_state.get("current_stage", final_status))
 
+        meta = dict(task.metadata_json or {})
+        meta["execution_diagnostics"] = exec_diag
+        if stop_reason_val:
+            meta["stop_reason"] = stop_reason_val
+        if research_outcome_val:
+            meta["research_outcome"] = research_outcome_val
+        task.metadata_json = meta
         task.status = final_status
         task.current_stage = final_status
         task.progress = 100 if final_status == "completed" else task.progress
@@ -933,6 +1042,7 @@ async def _execute_research_task(
                     brave_api_key=settings.brave_api_key,
                     timeout_seconds=int(claimed["search_timeout"]),
                     fallback_on_empty=bool(claimed.get("search_fallback_on_empty", False)),
+                    rate_limiter=execution_manager.get_rate_limiter(),
                 )
 
                 async def on_stage_event(
@@ -1079,7 +1189,14 @@ async def _execute_research_task(
         ),
         task_id=task_id,
         agent_id=agent_id,
-        payload={"duration_ms": duration_ms, "report_id": report_id, "status": final_status},
+        payload={
+            "duration_ms": duration_ms,
+            "report_id": report_id,
+            "status": final_status,
+            "stop_reason": (final_state or {}).get("stop_reason"),
+            "research_outcome": (final_state or {}).get("research_outcome"),
+            "execution_diagnostics": (final_state or {}).get("execution_diagnostics") or {},
+        },
     )
 
 

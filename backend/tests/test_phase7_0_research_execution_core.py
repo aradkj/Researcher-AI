@@ -62,7 +62,7 @@ class _StubProvider(SearchProvider):
         ("2.5", 2.5),
         ("120", 60.0),
         ("-5", None),
-        ("Wed, 21 Oct 2015 07:28:00 GMT", None),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 0.0),
     ],
 )
 def test_p7_parse_retry_after(raw: str | None, expected: float | None) -> None:

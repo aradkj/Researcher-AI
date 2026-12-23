@@ -19,8 +19,9 @@ import {
 import { ArrowLeftOutlined, FileTextOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useNavigate, useParams } from "react-router";
 import { api } from "../api/client";
+import { ExecutionDiagnosticsPanel } from "../components/ExecutionDiagnosticsPanel";
 import { formatDateTime, StatusTag } from "../components/StatusBadge";
-import type { ExecutionEvent, ResearchTaskDetail } from "../types/api";
+import type { ExecutionDiagnostics, ExecutionEvent, ResearchTaskDetail } from "../types/api";
 import { useEventStream } from "../utils/useEventStream";
 
 const { Title, Text, Paragraph } = Typography;
@@ -30,6 +31,7 @@ export function TaskDetailPage() {
   const navigate = useNavigate();
   const [task, setTask] = useState<ResearchTaskDetail | null>(null);
   const [events, setEvents] = useState<ExecutionEvent[]>([]);
+  const [liveDiagnostics, setLiveDiagnostics] = useState<ExecutionDiagnostics | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -43,6 +45,9 @@ export function TaskDetailPage() {
       ]);
       setTask(detail);
       setEvents(activity.items);
+      if (detail.execution_diagnostics && Object.keys(detail.execution_diagnostics).length > 0) {
+        setLiveDiagnostics(detail.execution_diagnostics);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load task details.");
     } finally {
@@ -52,6 +57,7 @@ export function TaskDetailPage() {
 
   useEffect(() => {
     setLoading(true);
+    setLiveDiagnostics(null);
     void load();
   }, [load]);
 
@@ -60,6 +66,13 @@ export function TaskDetailPage() {
     enabled: Boolean(id && (task?.status === "running" || task?.status === "pending" || task?.status === "queued")),
     onEvent: (ev) => {
       setEvents((prev) => (prev.some((x) => x.id === ev.id) ? prev : [ev, ...prev]));
+      const payloadDiag = ev.payload_json?.execution_diagnostics as ExecutionDiagnostics | undefined;
+      if (payloadDiag && typeof payloadDiag === "object") {
+        setLiveDiagnostics((prev) => ({
+          ...(prev || {}),
+          ...payloadDiag,
+        }));
+      }
       if (
         ev.event_type === "task_completed" ||
         ev.event_type === "task_failed" ||
@@ -93,6 +106,7 @@ export function TaskDetailPage() {
   }
 
   const latestSession = task.sessions[task.sessions.length - 1];
+  const activeDiagnostics = liveDiagnostics || task.execution_diagnostics || null;
 
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
@@ -302,6 +316,18 @@ export function TaskDetailPage() {
                 </Space>
               ) : (
                 <Empty description="No research session state persisted yet." />
+              ),
+            },
+            {
+              key: "diagnostics",
+              label: "Diagnostics",
+              children: (
+                <ExecutionDiagnosticsPanel
+                  diagnostics={activeDiagnostics}
+                  executionStatus={task.status}
+                  stopReason={task.stop_reason}
+                  researchOutcome={task.research_outcome}
+                />
               ),
             },
             {

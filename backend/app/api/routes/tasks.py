@@ -25,7 +25,7 @@ from app.services.research_service import (
     delete_task_with_cleanup,
     prepare_task_for_resume,
     prepare_task_for_start,
-    request_task_cancellation,
+    request_task_cancellation_with_event,
     schedule_task_execution,
 )
 
@@ -104,8 +104,10 @@ async def retry_task(task_id: str) -> ResearchTaskSummaryOut:
 
 
 @router.post("/{task_id}/cancel", response_model=ResearchTaskSummaryOut)
-def cancel_task(task_id: str, db: Session = Depends(get_db)) -> ResearchTaskSummaryOut:
-    task = request_task_cancellation(db, task_id)
+async def cancel_task(task_id: str, db: Session = Depends(get_db)) -> ResearchTaskSummaryOut:
+    task, envelope = request_task_cancellation_with_event(db, task_id, publish_live=False)
+    if envelope is not None:
+        await event_broker.publish(envelope)
     return ResearchTaskSummaryOut.model_validate(task)
 
 

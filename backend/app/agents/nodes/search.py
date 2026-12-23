@@ -78,6 +78,9 @@ def make_search_node(deps: ResearchGraphDeps):
         configured_provider = deps.search_provider.name
         new_count = 0
         duplicate_hits_skipped = 0
+        batch_retry_count = 0
+        batch_retry_wait_ms = 0.0
+        cancelled_count = 0
         batch_actual_providers: set[str] = set()
         raw_by_canon: dict[str, dict[str, Any]] = {}
         for existing_r in raw_results:
@@ -87,9 +90,31 @@ def make_search_node(deps: ResearchGraphDeps):
                     u = canonicalize_url(u)
                 if u not in raw_by_canon:
                     raw_by_canon[u] = existing_r
-        for query in batch:
+        for idx_q, query in enumerate(batch):
             if should_abort(state, deps):
-                return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+                cancelled_count = len(batch) - idx_q
+                prev_search = dict(exec_diag.get("search") or {})
+                exec_diag["search"] = {
+                    **prev_search,
+                    "planned_count": len(initial_planned_keys),
+                    "initial_planned_count": len(initial_planned_keys),
+                    "follow_up_count": sum(1 for m in executed_meta if m.get("origin") == "follow_up"),
+                    "executed_count": len(executed_meta),
+                    "cancelled_count": int(prev_search.get("cancelled_count", 0)) + cancelled_count,
+                    "skipped_count": len(skipped_queries),
+                    "partial_execution": True,
+                    "coverage_complete": False,
+                }
+                return {
+                    "cancelled": True,
+                    "status": "cancelled",
+                    "current_stage": "cancelled",
+                    "executed_queries": executed,
+                    "executed_query_metadata": executed_meta,
+                    "raw_search_results": raw_results,
+                    "search_errors": errors,
+                    "execution_diagnostics": exec_diag,
+                }
             q_key = query.lower()
             q_meta = pending_meta_map.get(q_key, {})
             q_lang = detect_language(query)[0]
@@ -115,6 +140,8 @@ def make_search_node(deps: ResearchGraphDeps):
             q_t0 = time.monotonic()
             try:
                 hits = await deps.search_provider.search(query, max_results=deps.search_max_results)
+                batch_retry_count += int(getattr(deps.search_provider, "last_retry_count", 0) or 0)
+                batch_retry_wait_ms += float(getattr(deps.search_provider, "last_retry_wait_ms", 0.0) or 0.0)
                 raw_attempts = getattr(deps.search_provider, "last_attempts", None)
                 if isinstance(raw_attempts, list):
                     provider_attempts = [
@@ -191,6 +218,8 @@ def make_search_node(deps: ResearchGraphDeps):
             except Exception as exc:
                 outcome = "error"
                 errors.append(f"Query '{query}' failed: {sanitize_error_text(str(exc))}")
+                batch_retry_count += int(getattr(deps.search_provider, "last_retry_count", 0) or 0)
+                batch_retry_wait_ms += float(getattr(deps.search_provider, "last_retry_wait_ms", 0.0) or 0.0)
                 raw_attempts = getattr(deps.search_provider, "last_attempts", None)
                 if isinstance(raw_attempts, list):
                     provider_attempts = [
@@ -233,24 +262,37 @@ def make_search_node(deps: ResearchGraphDeps):
             and m.get("configured_provider")
             and m.get("actual_provider") != m.get("configured_provider")
         )
+        prev_search_diag = dict(exec_diag.get("search") or {})
+        follow_up_count = sum(1 for m in executed_meta if m.get("origin") == "follow_up")
+        limiter = getattr(deps.search_provider, "rate_limiter", None)
+        rate_limiter_diag = limiter.diagnostics() if limiter is not None and hasattr(limiter, "diagnostics") else None
+        total_retry_count = int(prev_search_diag.get("retry_count", 0)) + batch_retry_count
+        total_retry_wait_ms = round(float(prev_search_diag.get("retry_wait_ms", 0.0)) + batch_retry_wait_ms, 2)
         search_diag: dict[str, Any] = {
-            "planned_count": len(initial_planned_keys),
+            "planned_count": len(initial_planned_keys) + follow_up_count,
+            "initial_planned_count": len(initial_planned_keys),
+            "follow_up_count": follow_up_count,
             "executed_count": len(executed_meta),
             "ok_count": ok_queries_count,
             "empty_count": empty_queries_count,
             "failed_count": failed_queries_count,
+            "cancelled_count": int(prev_search_diag.get("cancelled_count", 0)) + cancelled_count,
             "skipped_count": len(skipped_queries),
-            "skipped_queries": skipped_queries,
-            "duplicate_hits_skipped": duplicate_hits_skipped,
+            "skipped_queries": skipped_queries[:20],
+            "duplicate_hits_skipped": int(prev_search_diag.get("duplicate_hits_skipped", 0)) + duplicate_hits_skipped,
             "unique_canonical_urls": len(raw_by_canon),
             "unique_registrable_domains": len(unique_reg_domains),
             "fallback_used_count": fallback_used_count,
+            "retry_count": total_retry_count,
+            "retry_wait_ms": total_retry_wait_ms,
             "configured_provider": configured_provider,
             "actual_providers": sorted(batch_actual_providers),
-            "total_duration_ms": round((time.monotonic() - batch_t0) * 1000, 1),
+            "total_duration_ms": round(float(prev_search_diag.get("total_duration_ms", 0.0)) + (time.monotonic() - batch_t0) * 1000, 1),
             "coverage_complete": len(skipped_queries) == 0 and failed_queries_count == 0,
             "partial_execution": len(skipped_queries) > 0 or (ok_queries_count > 0 and failed_queries_count > 0),
         }
+        if isinstance(rate_limiter_diag, dict):
+            search_diag["rate_limiter"] = rate_limiter_diag
         exec_diag["search"] = search_diag
         actual_providers_sorted = sorted(batch_actual_providers)
         provider_label = (

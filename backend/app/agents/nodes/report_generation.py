@@ -124,19 +124,27 @@ def make_completion_node(deps: ResearchGraphDeps):
     async def completion_node(state: ResearchGraphState) -> dict[str, Any]:
         if state.get("cancelled"):
             reason, outcome, summary = resolve_stop_reason_and_outcome(cancelled=True)
+            exec_diag = dict(state.get("execution_diagnostics") or {})
+            exec_diag["terminal"] = {
+                "execution_status": "cancelled",
+                "stop_reason": reason,
+                "research_outcome": outcome,
+                "completion_summary": summary,
+            }
             ev = await notify(
                 deps,
                 "completion",
                 "warning",
                 summary,
                 100,
-                {"stop_reason": reason, "research_outcome": outcome},
+                {"stop_reason": reason, "research_outcome": outcome, "execution_diagnostics": exec_diag},
             )
             return {
                 "status": "cancelled",
                 "stop_reason": reason,
                 "research_outcome": outcome,
                 "completion_summary": summary,
+                "execution_diagnostics": exec_diag,
                 "current_stage": "cancelled",
                 "stage_history": [*state.get("stage_history", []), "cancelled"],
                 "events": [*state.get("events", []), ev],
@@ -182,19 +190,27 @@ def make_completion_node(deps: ResearchGraphDeps):
             )
 
         severity = "info" if outcome == "sufficient" else "warning"
+        exec_diag = dict(state.get("execution_diagnostics") or {})
+        exec_diag["terminal"] = {
+            "execution_status": "completed",
+            "stop_reason": reason,
+            "research_outcome": outcome,
+            "completion_summary": summary,
+        }
         ev = await notify(
             deps,
             "completion",
             severity,
             summary,
             100,
-            {"stop_reason": reason, "research_outcome": outcome},
+            {"stop_reason": reason, "research_outcome": outcome, "execution_diagnostics": exec_diag},
         )
         return {
             "status": "completed",
             "stop_reason": reason,
             "research_outcome": outcome,
             "completion_summary": summary,
+            "execution_diagnostics": exec_diag,
             "current_stage": "completed",
             "progress": 100,
             "stage_history": [*state.get("stage_history", []), "completed"],

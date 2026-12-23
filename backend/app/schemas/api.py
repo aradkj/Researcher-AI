@@ -223,6 +223,9 @@ class ResearchTaskDetailOut(ResearchTaskSummaryOut):
     normalized_question: str
     objective: str
     metadata_json: dict[str, Any]
+    execution_diagnostics: dict[str, Any] = Field(default_factory=dict)
+    stop_reason: str | None = None
+    research_outcome: str | None = None
     executions: list[TaskExecutionOut] = Field(default_factory=list)
     sessions: list[ResearchSessionOut] = Field(default_factory=list)
     sources: list[SourceOut] = Field(default_factory=list)

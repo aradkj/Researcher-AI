@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import email.utils
+import random
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -19,18 +23,47 @@ from app.core.security import canonicalize_url, extract_domain, validate_externa
 logger = get_logger(__name__)
 
 
-def _parse_retry_after(header_val: str | None) -> float | None:
-    """Safely parse a numeric `Retry-After` header (seconds), capped at 60s."""
+def _parse_retry_after(
+    header_val: str | None,
+    *,
+    now_dt: datetime | None = None,
+    max_seconds: float = 60.0,
+) -> float | None:
+    """Safely parse a `Retry-After` header (delta-seconds or RFC 7231 HTTP-date).
+
+    - Negative delta-seconds return `None`.
+    - Past HTTP-dates clamp safely to `0.0`.
+    - Positive delays are capped at `max_seconds`.
+    - Timezone-naive HTTP-dates are interpreted as UTC.
+    """
     if not header_val:
         return None
     raw = str(header_val).strip()
+    if not raw:
+        return None
+    cap = max(0.0, float(max_seconds))
     try:
         val = float(raw)
-        if val < 0:
+        if val < 0 or val != val or val == float("inf"):
             return None
-        return min(60.0, val)
+        return min(cap, val)
     except ValueError:
+        pass
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
         return None
+    if parsed_dt is None:
+        return None
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    ref_now = now_dt if now_dt is not None else datetime.now(UTC)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    delta = (parsed_dt - ref_now).total_seconds()
+    if delta <= 0:
+        return 0.0
+    return min(cap, delta)
 
 
 class SearchAuthError(ExternalServiceError):
@@ -54,6 +87,22 @@ class SearchTransientError(ExternalServiceError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class ProviderRateLimitError(SearchTransientError):
+    """Raised when a provider rate-limiter queue is saturated or a wait times out."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        provider: str = "",
+        reason: str = "rate_limit_timeout",
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message, http_status=429, retry_after_seconds=retry_after_seconds)
+        self.provider = provider
+        self.reason = reason
+
+
 @dataclass(slots=True)
 class ProviderCapabilities:
     """Explicit, non-speculative capability metadata for a search provider."""
@@ -68,47 +117,165 @@ class ProviderCapabilities:
 
 
 class ProviderRateLimiter:
-    """Bounded async per-provider concurrency and minimum-interval guard."""
+    """Bounded async per-provider concurrency, fairness, and minimum-interval guard.
+
+    Scope: single-process runtime (shared via `ResearchExecutionManager` across tasks).
+    Automatically rebinds internal asyncio primitives if the active event loop changes.
+    """
 
     def __init__(
         self,
         *,
         max_concurrency: int = 2,
         min_interval_seconds: float = 0.0,
+        max_waiters: int = 32,
+        max_wait_seconds: float = 30.0,
+        clock_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
-        self._max_concurrency = max(1, max_concurrency)
-        self._min_interval_seconds = max(0.0, min_interval_seconds)
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._min_interval_seconds = max(0.0, float(min_interval_seconds))
+        self._max_waiters = max(1, int(max_waiters))
+        self._max_wait_seconds = max(0.01, float(max_wait_seconds))
+        self._clock = clock_fn or time.monotonic
+        self._sleep = sleep_fn or asyncio.sleep
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._semaphores: dict[str, asyncio.Semaphore] = {}
         self._last_call: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._active: dict[str, int] = {}
+        self._waiting: dict[str, int] = {}
+        # Cumulative diagnostics per provider
+        self._stats: dict[str, dict[str, float | int]] = {}
+
+    def _ensure_loop(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._loop is not loop:
+            self._loop = loop
+            self._semaphores.clear()
+            self._locks.clear()
+            self._active.clear()
+            self._waiting.clear()
+
+    def _get_stats(self, provider: str) -> dict[str, float | int]:
+        if provider not in self._stats:
+            self._stats[provider] = {
+                "acquired_count": 0,
+                "wait_count": 0,
+                "rejected_count": 0,
+                "timeout_count": 0,
+                "total_wait_ms": 0.0,
+            }
+        return self._stats[provider]
 
     def _get_sem(self, provider: str) -> asyncio.Semaphore:
+        self._ensure_loop()
         if provider not in self._semaphores:
             self._semaphores[provider] = asyncio.Semaphore(self._max_concurrency)
         return self._semaphores[provider]
 
     def _get_lock(self, provider: str) -> asyncio.Lock:
+        self._ensure_loop()
         if provider not in self._locks:
             self._locks[provider] = asyncio.Lock()
         return self._locks[provider]
 
     async def acquire_slot(self, provider: str) -> asyncio.Semaphore:
-        sem = self._get_sem(provider)
-        await sem.acquire()
+        key = str(provider or "default").strip().lower()
+        sem = self._get_sem(key)
+        stats = self._get_stats(key)
+        current_waiting = self._waiting.get(key, 0)
+        if current_waiting >= self._max_waiters:
+            stats["rejected_count"] = int(stats["rejected_count"]) + 1
+            raise ProviderRateLimitError(
+                f"Rate-limiter queue full for provider '{key}' (max_waiters={self._max_waiters}).",
+                provider=key,
+                reason="queue_full",
+            )
+
+        wait_t0 = self._clock()
+        self._waiting[key] = current_waiting + 1
+        waited = False
+        acquired = False
         try:
+            if sem.locked():
+                waited = True
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=self._max_wait_seconds)
+                acquired = True
+            except TimeoutError as exc:
+                stats["timeout_count"] = int(stats["timeout_count"]) + 1
+                raise ProviderRateLimitError(
+                    f"Timed out waiting for rate-limit slot for provider '{key}' "
+                    f"after {self._max_wait_seconds}s.",
+                    provider=key,
+                    reason="wait_timeout",
+                ) from exc
+
             if self._min_interval_seconds > 0:
-                async with self._get_lock(provider):
-                    now = time.monotonic()
-                    prev = self._last_call.get(provider)
+                async with self._get_lock(key):
+                    now = self._clock()
+                    prev = self._last_call.get(key)
                     if prev is not None:
                         wait = self._min_interval_seconds - (now - prev)
                         if wait > 0:
-                            await asyncio.sleep(wait)
-                    self._last_call[provider] = time.monotonic()
+                            waited = True
+                            await self._sleep(wait)
+                    self._last_call[key] = self._clock()
         except BaseException:
-            sem.release()
+            if acquired:
+                sem.release()
             raise
+        finally:
+            self._waiting[key] = max(0, self._waiting.get(key, 1) - 1)
+
+        elapsed_ms = max(0.0, (self._clock() - wait_t0) * 1000.0)
+        stats["acquired_count"] = int(stats["acquired_count"]) + 1
+        if waited or elapsed_ms >= 1.0:
+            stats["wait_count"] = int(stats["wait_count"]) + 1
+            stats["total_wait_ms"] = round(float(stats["total_wait_ms"]) + elapsed_ms, 2)
+        self._active[key] = self._active.get(key, 0) + 1
         return sem
+
+    def release_slot(self, provider: str, sem: asyncio.Semaphore) -> None:
+        key = str(provider or "default").strip().lower()
+        self._active[key] = max(0, self._active.get(key, 1) - 1)
+        sem.release()
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Return a bounded snapshot of per-provider rate-limiter diagnostics."""
+        providers_diag: dict[str, Any] = {}
+        for key in sorted(set(self._stats.keys()) | set(self._semaphores.keys())):
+            s = self._get_stats(key)
+            providers_diag[key] = {
+                "acquired_count": int(s["acquired_count"]),
+                "wait_count": int(s["wait_count"]),
+                "rejected_count": int(s["rejected_count"]),
+                "timeout_count": int(s["timeout_count"]),
+                "total_wait_ms": round(float(s["total_wait_ms"]), 2),
+                "active_count": self._active.get(key, 0),
+                "waiting_count": self._waiting.get(key, 0),
+            }
+        return {
+            "max_concurrency": self._max_concurrency,
+            "min_interval_seconds": self._min_interval_seconds,
+            "max_waiters": self._max_waiters,
+            "max_wait_seconds": self._max_wait_seconds,
+            "providers": providers_diag,
+        }
+
+    def reset(self) -> None:
+        """Clear runtime state and diagnostics (for shutdown or isolated tests)."""
+        self._loop = None
+        self._semaphores.clear()
+        self._last_call.clear()
+        self._locks.clear()
+        self._active.clear()
+        self._waiting.clear()
+        self._stats.clear()
 
 
 @dataclass(slots=True)
@@ -246,7 +413,7 @@ class TavilySearchProvider(SearchProvider):
                     f"Tavily authentication failed (HTTP {resp.status_code}). Check TAVILY_API_KEY.",
                     http_status=resp.status_code,
                 )
-            if resp.status_code in {429, 500, 502, 503, 504}:
+            if resp.status_code in {408, 429, 500, 502, 503, 504}:
                 raise SearchTransientError(
                     f"Tavily temporarily unavailable (HTTP {resp.status_code}).",
                     http_status=resp.status_code,
@@ -336,7 +503,7 @@ class BraveSearchProvider(SearchProvider):
                     f"Brave authentication failed (HTTP {resp.status_code}). Check BRAVE_API_KEY.",
                     http_status=resp.status_code,
                 )
-            if resp.status_code in {429, 500, 502, 503, 504}:
+            if resp.status_code in {408, 429, 500, 502, 503, 504}:
                 raise SearchTransientError(
                     f"Brave temporarily unavailable (HTTP {resp.status_code}).",
                     http_status=resp.status_code,
@@ -538,7 +705,7 @@ class DuckDuckGoSearchProvider(SearchProvider):
                 "https://lite.duckduckgo.com/lite/",
                 data={"q": query},
             )
-            if resp.status_code in {403, 429, 500, 502, 503, 504}:
+            if resp.status_code in {403, 408, 429, 500, 502, 503, 504}:
                 raise SearchTransientError(
                     f"DuckDuckGo search rate-limited or blocked (HTTP {resp.status_code}).",
                     http_status=resp.status_code,
@@ -554,7 +721,7 @@ class DuckDuckGoSearchProvider(SearchProvider):
                         "https://lite.duckduckgo.com/lite/",
                         data={"q": compact},
                     )
-                    if retry.status_code in {403, 429, 500, 502, 503, 504}:
+                    if retry.status_code in {403, 408, 429, 500, 502, 503, 504}:
                         raise SearchTransientError(
                             f"DuckDuckGo compact retry rate-limited or blocked (HTTP {retry.status_code}).",
                             http_status=retry.status_code,
@@ -671,11 +838,19 @@ class FallbackSearchProvider(SearchProvider):
     requires_api_key: bool = False
     fallback_on_empty: bool = False
     max_provider_attempts: int = 3
+    max_retries_per_provider: int = 0
+    base_backoff_seconds: float = 0.25
+    max_backoff_seconds: float = 30.0
+    jitter_ratio: float = 0.2
     rate_limiter: ProviderRateLimiter | None = None
+    sleep_fn: Callable[[float], Awaitable[Any]] | None = None
+    jitter_fn: Callable[[float], float] | None = None
     last_errors: list[str] = field(default_factory=list)
     last_attempts: list[dict[str, str]] = field(default_factory=list)
     last_attempt_durations_ms: list[dict[str, Any]] = field(default_factory=list)
     last_provider_used: str = ""
+    last_retry_count: int = 0
+    last_retry_wait_ms: float = 0.0
 
     def __post_init__(self) -> None:
         if self.providers:
@@ -693,15 +868,35 @@ class FallbackSearchProvider(SearchProvider):
             fallback_available=configured_count > 1,
         )
 
+    def _compute_backoff(self, retry_index: int, retry_after_seconds: float | None) -> float:
+        max_wait = max(0.0, float(self.max_backoff_seconds))
+        if retry_after_seconds is not None:
+            return min(max_wait, max(0.0, float(retry_after_seconds)))
+        base = max(0.0, float(self.base_backoff_seconds))
+        raw_delay: float = float(min(max_wait, base * (2 ** max(0, retry_index))))
+        ratio = max(0.0, min(1.0, float(self.jitter_ratio)))
+        if ratio <= 0.0 or raw_delay <= 0.0:
+            return raw_delay
+        jitter_bound = raw_delay * ratio
+        if self.jitter_fn is not None:
+            jitter = max(0.0, min(jitter_bound, float(self.jitter_fn(jitter_bound))))
+        else:
+            jitter = random.uniform(0.0, jitter_bound)
+        return float(min(max_wait, raw_delay + jitter))
+
     async def search(self, query: str, *, max_results: int = 6) -> list[SearchResultItem]:
         self.last_errors = []
         self.last_attempts = []
         self.last_attempt_durations_ms = []
         self.last_provider_used = ""
+        self.last_retry_count = 0
+        self.last_retry_wait_ms = 0.0
         auth_errors: list[str] = []
         transient_errors: list[str] = []
         attempts = 0
         max_attempts = max(1, self.max_provider_attempts)
+        max_retries = max(0, int(self.max_retries_per_provider))
+        sleeper = self.sleep_fn or asyncio.sleep
         saw_empty_success = False
         chain_incomplete = False
 
@@ -713,53 +908,84 @@ class FallbackSearchProvider(SearchProvider):
                 chain_incomplete = True
                 break
             attempts += 1
-            t0 = time.monotonic()
-            sem: asyncio.Semaphore | None = None
-            try:
-                if self.rate_limiter is not None:
-                    sem = await self.rate_limiter.acquire_slot(provider.name)
-                results = await provider.search(query, max_results=max_results)
-                dur_ms = round((time.monotonic() - t0) * 1000, 1)
-                if results:
-                    self.last_provider_used = provider.name
-                    self.last_attempts.append({"provider": provider.name, "outcome": "ok"})
-                    self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "ok", "duration_ms": dur_ms})
-                    return results
-                saw_empty_success = True
-                self.last_attempts.append({"provider": provider.name, "outcome": "empty"})
-                self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "empty", "duration_ms": dur_ms})
-                if not self.fallback_on_empty:
-                    if transient_errors:
-                        break
-                    return []
-                logger.info("search_provider_empty_fallback", provider=provider.name)
-                continue
-            except SearchAuthError as exc:
-                dur_ms = round((time.monotonic() - t0) * 1000, 1)
-                msg = f"{provider.name}: {_sanitize_error_message(exc.message)}"
-                self.last_errors.append(msg)
-                auth_errors.append(msg)
-                self.last_attempts.append({"provider": provider.name, "outcome": "auth_error"})
-                self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "auth_error", "duration_ms": dur_ms})
-                logger.warning("search_provider_auth_error", provider=provider.name, error=msg)
-                # Permanent auth errors are NOT silently hidden — fail immediately
-                raise SearchAuthError(msg, http_status=exc.http_status) from exc
-            except SearchTransientError as exc:
-                dur_ms = round((time.monotonic() - t0) * 1000, 1)
-                msg = f"{provider.name}: {_sanitize_error_message(exc.message)}"
-                self.last_errors.append(msg)
-                transient_errors.append(msg)
-                self.last_attempts.append({"provider": provider.name, "outcome": "transient_error"})
-                self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "transient_error", "duration_ms": dur_ms})
-                logger.warning(
-                    "search_provider_transient_fallback",
-                    provider=provider.name,
-                    error=msg,
-                )
-                continue
-            finally:
-                if sem is not None:
-                    sem.release()
+            retry_idx = 0
+            while True:
+                t0 = time.monotonic()
+                sem: asyncio.Semaphore | None = None
+                try:
+                    if self.rate_limiter is not None:
+                        sem = await self.rate_limiter.acquire_slot(provider.name)
+                    results = await provider.search(query, max_results=max_results)
+                    dur_ms = round((time.monotonic() - t0) * 1000, 1)
+                    if results:
+                        self.last_provider_used = provider.name
+                        self.last_attempts.append({"provider": provider.name, "outcome": "ok"})
+                        self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "ok", "duration_ms": dur_ms})
+                        return results
+                    saw_empty_success = True
+                    self.last_attempts.append({"provider": provider.name, "outcome": "empty"})
+                    self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "empty", "duration_ms": dur_ms})
+                    if not self.fallback_on_empty:
+                        if transient_errors:
+                            break
+                        return []
+                    logger.info("search_provider_empty_fallback", provider=provider.name)
+                    break
+                except SearchAuthError as exc:
+                    dur_ms = round((time.monotonic() - t0) * 1000, 1)
+                    msg = f"{provider.name}: {_sanitize_error_message(exc.message)}"
+                    self.last_errors.append(msg)
+                    auth_errors.append(msg)
+                    self.last_attempts.append({"provider": provider.name, "outcome": "auth_error"})
+                    self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "auth_error", "duration_ms": dur_ms})
+                    logger.warning("search_provider_auth_error", provider=provider.name, error=msg)
+                    # Permanent auth errors are NOT silently hidden — fail immediately
+                    raise SearchAuthError(msg, http_status=exc.http_status) from exc
+                except SearchTransientError as exc:
+                    dur_ms = round((time.monotonic() - t0) * 1000, 1)
+                    msg = f"{provider.name}: {_sanitize_error_message(exc.message)}"
+                    can_retry = (
+                        exc.retryable
+                        and retry_idx < max_retries
+                        and not isinstance(exc, ProviderRateLimitError)
+                    )
+                    if can_retry:
+                        delay = self._compute_backoff(retry_idx, exc.retry_after_seconds)
+                        retry_idx += 1
+                        self.last_retry_count += 1
+                        self.last_retry_wait_ms = round(self.last_retry_wait_ms + delay * 1000.0, 2)
+                        self.last_attempt_durations_ms.append(
+                            {
+                                "provider": provider.name,
+                                "outcome": "retry_scheduled",
+                                "duration_ms": dur_ms,
+                                "retry_delay_ms": round(delay * 1000.0, 1),
+                            }
+                        )
+                        if sem is not None and self.rate_limiter is not None:
+                            self.rate_limiter.release_slot(provider.name, sem)
+                            sem = None
+                        if delay > 0:
+                            await sleeper(delay)
+                        continue
+                    self.last_errors.append(msg)
+                    transient_errors.append(msg)
+                    self.last_attempts.append({"provider": provider.name, "outcome": "transient_error"})
+                    self.last_attempt_durations_ms.append({"provider": provider.name, "outcome": "transient_error", "duration_ms": dur_ms})
+                    logger.warning(
+                        "search_provider_transient_fallback",
+                        provider=provider.name,
+                        error=msg,
+                    )
+                    break
+                finally:
+                    if sem is not None:
+                        if self.rate_limiter is not None:
+                            self.rate_limiter.release_slot(provider.name, sem)
+                        else:
+                            sem.release()
+            if saw_empty_success and not self.fallback_on_empty:
+                break
 
         if auth_errors:
             raise SearchAuthError("; ".join(auth_errors))
@@ -796,8 +1022,13 @@ def build_search_provider(
     client: httpx.AsyncClient | None = None,
     enable_fallback: bool = True,
     fallback_on_empty: bool = False,
+    rate_limiter: ProviderRateLimiter | None = None,
+    max_retries_per_provider: int = 0,
+    base_backoff_seconds: float = 0.25,
+    max_backoff_seconds: float = 30.0,
 ) -> SearchProvider:
-    """Instantiate the requested search provider with optional controlled fallback."""
+    """Instantiate the requested search provider with optional controlled fallback and rate limiting."""
+    wrap_single = rate_limiter is not None or max_retries_per_provider > 0
     normalized = provider_name.strip().lower()
     if normalized == "tavily":
         tavily = TavilySearchProvider(
@@ -811,6 +1042,20 @@ def build_search_provider(
             return FallbackSearchProvider(
                 providers=[tavily, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)],
                 fallback_on_empty=fallback_on_empty,
+                rate_limiter=rate_limiter,
+                max_retries_per_provider=max_retries_per_provider,
+                base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
+            )
+        if wrap_single:
+            return FallbackSearchProvider(
+                providers=[tavily],
+                fallback_on_empty=fallback_on_empty,
+                max_provider_attempts=1,
+                rate_limiter=rate_limiter,
+                max_retries_per_provider=max_retries_per_provider,
+                base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
             )
         return tavily
     if normalized == "brave":
@@ -825,10 +1070,35 @@ def build_search_provider(
             return FallbackSearchProvider(
                 providers=[brave, DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)],
                 fallback_on_empty=fallback_on_empty,
+                rate_limiter=rate_limiter,
+                max_retries_per_provider=max_retries_per_provider,
+                base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
+            )
+        if wrap_single:
+            return FallbackSearchProvider(
+                providers=[brave],
+                fallback_on_empty=fallback_on_empty,
+                max_provider_attempts=1,
+                rate_limiter=rate_limiter,
+                max_retries_per_provider=max_retries_per_provider,
+                base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
             )
         return brave
     if normalized == "duckduckgo":
-        return DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)
+        ddg = DuckDuckGoSearchProvider(timeout_seconds=timeout_seconds, client=client)
+        if wrap_single:
+            return FallbackSearchProvider(
+                providers=[ddg],
+                fallback_on_empty=fallback_on_empty,
+                max_provider_attempts=1,
+                rate_limiter=rate_limiter,
+                max_retries_per_provider=max_retries_per_provider,
+                base_backoff_seconds=base_backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
+            )
+        return ddg
     return UnconfiguredSearchProvider("Web search provider is set to 'none'.")
 
 

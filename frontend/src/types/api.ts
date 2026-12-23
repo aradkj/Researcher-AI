@@ -203,10 +203,87 @@ export interface ResearchTaskSummary {
   updated_at: string;
 }
 
+export interface SearchDiagnostics {
+  planned_count?: number;
+  initial_planned_count?: number;
+  follow_up_count?: number;
+  executed_count?: number;
+  ok_count?: number;
+  empty_count?: number;
+  failed_count?: number;
+  cancelled_count?: number;
+  skipped_count?: number;
+  skipped_queries?: string[];
+  duplicate_hits_skipped?: number;
+  unique_canonical_urls?: number;
+  unique_registrable_domains?: number;
+  fallback_used_count?: number;
+  retry_count?: number;
+  retry_wait_ms?: number;
+  configured_provider?: string;
+  actual_providers?: string[];
+  total_duration_ms?: number;
+  coverage_complete?: boolean;
+  partial_execution?: boolean;
+  rate_limiter?: {
+    max_concurrency?: number;
+    min_interval_seconds?: number;
+    providers?: Record<
+      string,
+      {
+        acquired_count?: number;
+        wait_count?: number;
+        rejected_count?: number;
+        timeout_count?: number;
+        total_wait_ms?: number;
+        active_count?: number;
+        waiting_count?: number;
+      }
+    >;
+  };
+}
+
+export interface SourceCollectionDiagnostics {
+  raw_results_count?: number;
+  invalid_candidates_count?: number;
+  unique_candidates_count?: number;
+  total_sources?: number;
+  active_sources_count?: number;
+  new_sources?: number;
+  retrieval_attempts?: number;
+  fetched_count?: number;
+  fetch_failed_count?: number;
+  blocked_count?: number;
+  blocked_this_batch?: number;
+  empty_count?: number;
+  truncated_count?: number;
+  duplicate_sources_skipped?: number;
+  skipped_budget_count?: number;
+  total_duration_ms?: number;
+  partial_acquisition?: boolean;
+}
+
+export interface TerminalDiagnostics {
+  execution_status?: string;
+  stop_reason?: string;
+  research_outcome?: string;
+  completion_summary?: string;
+  duration_ms?: number;
+}
+
+export interface ExecutionDiagnostics {
+  search?: SearchDiagnostics;
+  source_collection?: SourceCollectionDiagnostics;
+  terminal?: TerminalDiagnostics;
+}
+
 export interface ResearchTaskDetail extends ResearchTaskSummary {
   normalized_question: string;
   objective: string;
   metadata_json: Record<string, unknown>;
+  execution_diagnostics?: ExecutionDiagnostics;
+  stop_reason?: string | null;
+  research_outcome?: string | null;
   executions: TaskExecution[];
   sessions: ResearchSession[];
   sources: SourceRecord[];

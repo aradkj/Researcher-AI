@@ -84,8 +84,18 @@ def make_source_collection_node(
     fetcher = fetch_metadata_fn or fetch_and_extract_source_metadata
 
     async def source_collection_node(state: ResearchGraphState) -> dict[str, Any]:
+        exec_diag: dict[str, Any] = dict(state.get("execution_diagnostics") or {})
         if should_abort(state, deps):
-            return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+            exec_diag["source_collection"] = {
+                **dict(exec_diag.get("source_collection") or {}),
+                "partial_acquisition": True,
+            }
+            return {
+                "cancelled": True,
+                "status": "cancelled",
+                "current_stage": "cancelled",
+                "execution_diagnostics": exec_diag,
+            }
         max_sources = max(1, int(state.get("max_sources", 20)))
         existing_sources: list[CollectedSource] = list(state.get("sources", []))
         seen_canonical: set[str] = set()
@@ -98,56 +108,88 @@ def make_source_collection_node(
                         seen_canonical.add(str(candidate_u))
         newly_added = 0
         duplicate_sources_skipped = 0
+        invalid_candidates_count = 0
         skipped_budget_count = 0
         blocked_count = 0
+        retrieval_attempts = 0
         t0 = time.monotonic()
-        exec_diag: dict[str, Any] = dict(state.get("execution_diagnostics") or {})
+        max_blocked_records = max_sources * 2
+        active_budget_used = sum(1 for s in existing_sources if s.get("status") != "blocked")
+        existing_blocked_count = sum(1 for s in existing_sources if s.get("status") == "blocked")
+        unique_candidates_seen: set[str] = set()
 
         raw_items = list(state.get("raw_search_results", []))
         for item in raw_items:
             if should_abort(state, deps):
-                return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
-            if len(existing_sources) >= max_sources:
-                skipped_budget_count += 1
-                continue
+                exec_diag["source_collection"] = {
+                    "raw_results_count": len(raw_items),
+                    "total_sources": len(existing_sources),
+                    "new_sources": newly_added,
+                    "invalid_candidates_count": invalid_candidates_count,
+                    "unique_candidates_count": len(unique_candidates_seen),
+                    "duplicate_sources_skipped": duplicate_sources_skipped,
+                    "blocked_count": existing_blocked_count + blocked_count,
+                    "blocked_this_batch": blocked_count,
+                    "retrieval_attempts": retrieval_attempts,
+                    "skipped_budget_count": skipped_budget_count,
+                    "partial_acquisition": True,
+                }
+                return {
+                    "cancelled": True,
+                    "status": "cancelled",
+                    "current_stage": "cancelled",
+                    "sources": existing_sources,
+                    "execution_diagnostics": exec_diag,
+                }
             url = str(item.get("url", "")).strip()
             if not url:
+                invalid_candidates_count += 1
                 continue
             try:
                 canon_url = canonicalize_url(url)
             except Exception as exc:
+                invalid_candidates_count += 1
                 blocked_count += 1
-                existing_sources.append(
-                    _blocked_source_record(
-                        item,
-                        url=url,
-                        canon_url=url,
-                        default_provider=deps.search_provider.name,
-                        reason=str(exc),
+                if existing_blocked_count + blocked_count <= max_blocked_records:
+                    existing_sources.append(
+                        _blocked_source_record(
+                            item,
+                            url=url,
+                            canon_url=url,
+                            default_provider=deps.search_provider.name,
+                            reason=str(exc),
+                        )
                     )
-                )
                 continue
             if canon_url in seen_canonical:
                 duplicate_sources_skipped += 1
                 continue
+            unique_candidates_seen.add(canon_url)
+
+            # Enforce unique non-blocked source budget AFTER deduplication & invalid filtering
+            if active_budget_used >= max_sources:
+                skipped_budget_count += 1
+                continue
             seen_canonical.add(canon_url)
 
-            # Strict SSRF check before any outbound fetch
+            # Strict SSRF check before any outbound fetch (blocked items do NOT consume active budget)
             try:
                 validate_external_url(url, resolve_dns=deps.resolve_dns_for_fetch)
             except Exception as exc:
                 blocked_count += 1
-                existing_sources.append(
-                    _blocked_source_record(
-                        item,
-                        url=url,
-                        canon_url=canon_url,
-                        default_provider=deps.search_provider.name,
-                        reason=str(exc),
+                if existing_blocked_count + blocked_count <= max_blocked_records:
+                    existing_sources.append(
+                        _blocked_source_record(
+                            item,
+                            url=url,
+                            canon_url=canon_url,
+                            default_provider=deps.search_provider.name,
+                            reason=str(exc),
+                        )
                     )
-                )
                 continue
 
+            retrieval_attempts += 1
             try:
                 if deps.fetch_semaphore is not None:
                     async with deps.fetch_semaphore:
@@ -232,6 +274,7 @@ def make_source_collection_node(
                 )
             )
             newly_added += 1
+            active_budget_used += 1
 
         lang_summary, only_en = summarize_source_languages([dict(s) for s in existing_sources])
         q_lang = str(state.get("question_language") or "unknown")
@@ -240,14 +283,21 @@ def make_source_collection_node(
         fetch_failed_count = sum(1 for s in existing_sources if s.get("status") == "fetch_failed")
         empty_count = sum(1 for s in existing_sources if s.get("extraction_status") == "empty")
         total_blocked = sum(1 for s in existing_sources if s.get("status") == "blocked")
+        truncated_count = sum(1 for s in existing_sources if s.get("truncated"))
         sc_diag: dict[str, Any] = {
+            "raw_results_count": len(raw_items),
+            "invalid_candidates_count": invalid_candidates_count,
+            "unique_candidates_count": len(unique_candidates_seen),
             "total_sources": len(existing_sources),
+            "active_sources_count": active_budget_used,
             "new_sources": newly_added,
+            "retrieval_attempts": retrieval_attempts,
             "fetched_count": fetched_count,
             "fetch_failed_count": fetch_failed_count,
             "blocked_count": total_blocked,
             "blocked_this_batch": blocked_count,
             "empty_count": empty_count,
+            "truncated_count": truncated_count,
             "duplicate_sources_skipped": duplicate_sources_skipped,
             "skipped_budget_count": skipped_budget_count,
             "total_duration_ms": round((time.monotonic() - t0) * 1000, 1),

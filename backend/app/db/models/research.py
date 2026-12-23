@@ -79,6 +79,24 @@ class ResearchTask(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         cascade="all, delete-orphan",
     )
 
+    @property
+    def execution_diagnostics(self) -> dict[str, Any]:
+        meta = self.metadata_json if isinstance(self.metadata_json, dict) else {}
+        diag = meta.get("execution_diagnostics")
+        return dict(diag) if isinstance(diag, dict) else {}
+
+    @property
+    def stop_reason(self) -> str | None:
+        meta = self.metadata_json if isinstance(self.metadata_json, dict) else {}
+        val = meta.get("stop_reason")
+        return str(val) if val else None
+
+    @property
+    def research_outcome(self) -> str | None:
+        meta = self.metadata_json if isinstance(self.metadata_json, dict) else {}
+        val = meta.get("research_outcome")
+        return str(val) if val else None
+
 
 class TaskExecution(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Per-attempt execution record for a research task."""
