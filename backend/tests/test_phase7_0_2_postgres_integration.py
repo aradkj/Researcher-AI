@@ -794,7 +794,7 @@ def test_pg_catalog_emptiness_detects_user_objects_and_cleans_up(
             )
             conn.execute(
                 text(
-                    f"CREATE OPERATOR {schema}.===+ "
+                    f"CREATE OPERATOR {schema}.=== "
                     f"(LEFTARG = INT, RIGHTARG = INT, FUNCTION = {schema}.probe_fn)"
                 )
             )
@@ -812,7 +812,7 @@ def test_pg_catalog_emptiness_detects_user_objects_and_cleans_up(
         assert "probe_enum" in s.get("types", [])
         assert "probe_dom" in s.get("types", [])
         assert "probe_comp" in s.get("types", [])
-        assert "===+" in s.get("operators", [])
+        assert "===" in s.get("operators", [])
     finally:
         with eng.begin() as conn:
             conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
