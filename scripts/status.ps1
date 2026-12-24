@@ -20,11 +20,21 @@ function Test-PortOpen([string]$TargetHost, [int]$Port) {
     } catch { return $false } finally { $client.Close() }
 }
 
+$EnvFile = Join-Path $ProjectRoot ".env"
+$PgPort = 5432
+if (Test-Path $EnvFile) {
+    Get-Content $EnvFile | ForEach-Object {
+        if ($_ -match "^\s*POSTGRES_PORT=(\d+)\s*$") {
+            $PgPort = [int]$Matches[1]
+        }
+    }
+}
+
 Write-Host "=== Researcher Agent Status ===" -ForegroundColor Cyan
 foreach ($entry in @(
     @{ Name = "Backend API"; Port = 8000; PidFile = "backend.pid" },
     @{ Name = "Frontend UI"; Port = 5173; PidFile = "frontend.pid" },
-    @{ Name = "PostgreSQL";  Port = 5432; PidFile = "" },
+    @{ Name = "PostgreSQL";  Port = $PgPort; PidFile = "" },
     @{ Name = "Ollama API";  Port = 11434; PidFile = "" }
 )) {
     $open = Test-PortOpen "127.0.0.1" $entry.Port

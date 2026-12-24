@@ -731,6 +731,7 @@ class OllamaClient:
         temperature: float = 0.2,
         json_mode: bool = False,
         think: bool | None = None,
+        num_predict: int | None = None,
         timeout_seconds: int | None = None,
     ) -> OllamaGenerationResult:
         """Send a non-streaming chat completion request to Ollama."""
@@ -743,14 +744,22 @@ class OllamaClient:
                 details={"operation": "chat"},
             )
 
+        options: dict[str, Any] = {
+            "temperature": temperature,
+            "num_ctx": self.num_ctx,
+        }
+        if num_predict is not None:
+            options["num_predict"] = num_predict
+        elif json_mode:
+            # Bound structured JSON generation so verbose models (e.g. qwen3.5:9b)
+            # do not stall a per-source loop with 2,500+ token responses.
+            options["num_predict"] = 1536
+
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "stream": False,
-            "options": {
-                "temperature": temperature,
-                "num_ctx": self.num_ctx,
-            },
+            "options": options,
         }
         if json_mode:
             payload["format"] = "json"
