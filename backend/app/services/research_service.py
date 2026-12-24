@@ -131,10 +131,18 @@ class ResearchExecutionManager:
     def register(self, task_id: str, handle: asyncio.Task[None]) -> None:
         self._running_tasks[task_id] = handle
 
-        def _cleanup(_: asyncio.Task[None]) -> None:
-            if self._running_tasks.get(task_id) is handle:
+        def _cleanup(done: asyncio.Task[None]) -> None:
+            if self._running_tasks.get(task_id) is done:
                 self._running_tasks.pop(task_id, None)
             self._cancel_flags.discard(task_id)
+            if not done.cancelled():
+                exc = done.exception()
+                if exc is not None:
+                    logger.error(
+                        "background_research_task_unhandled_exception",
+                        task_id=task_id,
+                        error=type(exc).__name__,
+                    )
 
         handle.add_done_callback(_cleanup)
 

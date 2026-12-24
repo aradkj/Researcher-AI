@@ -36,8 +36,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
 PG_URL = os.getenv("TEST_POSTGRES_URL", "").strip()
-PG_MIGRATION_URL = os.getenv("TEST_POSTGRES_MIGRATION_URL", "").strip() or PG_URL
+PG_MIGRATION_URL = os.getenv("TEST_POSTGRES_MIGRATION_URL", "").strip()
 APP_DB_URL = os.getenv("DATABASE_URL", "").strip()
+
+ALLOWED_PG_SCHEMES = frozenset({"postgresql", "postgresql+psycopg", "postgresql+psycopg2"})
 
 pytestmark = [
     pytest.mark.postgres,
@@ -48,14 +50,72 @@ pytestmark = [
 ]
 
 
-def _assert_safe_isolated_pg_target(url: str) -> None:
-    if APP_DB_URL and url == APP_DB_URL:
-        raise RuntimeError("Refusing to run PG integration tests against DATABASE_URL.")
-    db_name = (urlparse(url).path or "").lstrip("/").lower()
+def _normalized_pg_identity(url: str) -> tuple[str, int, str]:
+    parsed = urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_PG_SCHEMES:
+        raise RuntimeError(
+            f"Unsupported PostgreSQL URL scheme '{scheme}'. "
+            f"Allowed: {sorted(ALLOWED_PG_SCHEMES)}."
+        )
+    host = (parsed.hostname or "127.0.0.1").lower()
+    port = int(parsed.port or 5432)
+    db_name = (parsed.path or "").lstrip("/").lower()
+    if not db_name:
+        raise RuntimeError("PostgreSQL test URL must specify a non-empty database name.")
+    return host, port, db_name
+
+
+def validate_isolated_postgres_url(
+    url: str,
+    *,
+    label: str = "TEST_POSTGRES_URL",
+    app_db_url: str | None = None,
+) -> tuple[str, int, str]:
+    """Fail-closed validation ensuring a URL targets an explicit isolated test PostgreSQL DB."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise RuntimeError(f"{label} must be explicitly configured and non-empty.")
+    host, port, db_name = _normalized_pg_identity(cleaned)
     if "test" not in db_name:
         raise RuntimeError(
-            f"Refusing to run PG integration tests against non-test database '{db_name}'."
+            f"Refusing to run PG tests via {label} against non-test database '{db_name}'."
         )
+    effective_app_url = APP_DB_URL if app_db_url is None else app_db_url.strip()
+    if effective_app_url:
+        try:
+            app_id = _normalized_pg_identity(effective_app_url)
+        except RuntimeError:
+            app_id = None
+        if app_id is not None and (host, port, db_name) == app_id:
+            raise RuntimeError(
+                f"Refusing to run PG tests via {label} against application DATABASE_URL target."
+            )
+    return host, port, db_name
+
+
+def validate_distinct_postgres_targets(
+    integration_url: str,
+    migration_url: str,
+    *,
+    app_db_url: str | None = None,
+) -> None:
+    """Require integration and migration PostgreSQL URLs to target distinct databases."""
+    integ_id = validate_isolated_postgres_url(
+        integration_url, label="TEST_POSTGRES_URL", app_db_url=app_db_url
+    )
+    mig_id = validate_isolated_postgres_url(
+        migration_url, label="TEST_POSTGRES_MIGRATION_URL", app_db_url=app_db_url
+    )
+    if integ_id == mig_id:
+        raise RuntimeError(
+            "TEST_POSTGRES_MIGRATION_URL must target a separate database from TEST_POSTGRES_URL "
+            f"(both resolved to {integ_id[0]}:{integ_id[1]}/{integ_id[2]})."
+        )
+
+
+def _assert_safe_isolated_pg_target(url: str) -> None:
+    validate_isolated_postgres_url(url, label="TEST_POSTGRES_URL")
 
 
 def _supervise_pg_workers(
@@ -172,23 +232,20 @@ def pg_engine() -> Generator[Any, None, None]:
 def pg_empty_migration_engine() -> Generator[Any, None, None]:
     """Genuinely EMPTY isolated PostgreSQL fixture for Alembic migration certification.
 
-    Refuses to run if application tables already exist (never calls `create_all`).
+    Never falls back to `TEST_POSTGRES_URL`, never calls `create_all`, and refuses
+    to run if ANY table or view already exists in the schema.
     """
-    _assert_safe_isolated_pg_target(PG_MIGRATION_URL)
+    validate_distinct_postgres_targets(PG_URL, PG_MIGRATION_URL)
     dispose_engine()
     engine = init_engine(PG_MIGRATION_URL)
-    existing = set(sa_inspect(engine).get_table_names())
-    forbidden = existing & {
-        "research_tasks",
-        "execution_events",
-        "task_event_sequences",
-        "alembic_version",
-    }
-    if forbidden:
+    insp = sa_inspect(engine)
+    existing_tables = sorted(insp.get_table_names())
+    existing_views = sorted(insp.get_view_names())
+    if existing_tables or existing_views:
         dispose_engine()
         raise RuntimeError(
-            f"Migration certification requires a genuinely empty database; "
-            f"found existing tables: {sorted(forbidden)}"
+            "Migration certification requires a genuinely empty database; "
+            f"found tables={existing_tables}, views={existing_views}"
         )
     yield engine
     dispose_engine()
@@ -203,7 +260,7 @@ def test_pg_alembic_upgrade_head_from_empty_db(pg_empty_migration_engine: Any) -
     from alembic import command
     from alembic.config import Config
 
-    _assert_safe_isolated_pg_target(PG_MIGRATION_URL)
+    validate_distinct_postgres_targets(PG_URL, PG_MIGRATION_URL)
     cfg = Config("alembic.ini")
     cfg.set_main_option("sqlalchemy.url", PG_MIGRATION_URL)
     command.upgrade(cfg, "head")
