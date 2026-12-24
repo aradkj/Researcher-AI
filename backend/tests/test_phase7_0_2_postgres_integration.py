@@ -239,16 +239,117 @@ def _is_user_schema(name: str) -> bool:
 
 
 def find_non_empty_user_objects(engine: Any) -> dict[str, dict[str, list[str]]]:
-    """Return any tables or views found across ALL non-system schemas."""
-    insp = sa_inspect(engine)
+    """Return any persistent user-created objects across ALL non-system schemas.
+
+    On PostgreSQL, queries `pg_catalog` directly for tables, partitioned tables, views,
+    materialized views, foreign tables, sequences, functions/procedures, user-defined
+    types/domains/enums, non-default user schemas, and non-builtin extensions.
+    Fails closed if catalog inspection cannot complete.
+    """
+    dialect = getattr(getattr(engine, "dialect", None), "name", "")
     found: dict[str, dict[str, list[str]]] = {}
-    for schema in insp.get_schema_names():
-        if not _is_user_schema(schema):
-            continue
-        tables = sorted(insp.get_table_names(schema=schema))
-        views = sorted(insp.get_view_names(schema=schema))
-        if tables or views:
-            found[schema] = {"tables": tables, "views": views}
+
+    if dialect == "postgresql":
+        try:
+            with engine.connect() as conn:
+                # 1. Non-default user-created schemas
+                extra_schemas = [
+                    r[0]
+                    for r in conn.execute(
+                        text(
+                            "SELECT nspname FROM pg_catalog.pg_namespace "
+                            "WHERE nspname NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast') "
+                            "AND nspname NOT LIKE 'pg_temp_%' AND nspname NOT LIKE 'pg_toast_temp_%' "
+                            "ORDER BY nspname"
+                        )
+                    ).all()
+                ]
+                if extra_schemas:
+                    found["_schemas"] = {"user_schemas": extra_schemas}
+
+                # 2. User-installed extensions (exclude built-in plpgsql)
+                exts = [
+                    r[0]
+                    for r in conn.execute(
+                        text("SELECT extname FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql' ORDER BY extname")
+                    ).all()
+                ]
+                if exts:
+                    found["_extensions"] = {"extensions": exts}
+
+                # 3. Relations: tables (r), partitioned tables (p), views (v), matviews (m), foreign (f), sequences (S)
+                kind_map = {
+                    "r": "tables",
+                    "p": "partitioned_tables",
+                    "v": "views",
+                    "m": "materialized_views",
+                    "f": "foreign_tables",
+                    "S": "sequences",
+                }
+                rel_rows = conn.execute(
+                    text(
+                        "SELECT n.nspname, c.relkind, c.relname "
+                        "FROM pg_catalog.pg_class c "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') "
+                        "ORDER BY n.nspname, c.relkind, c.relname"
+                    )
+                ).all()
+                for schema, relkind, relname in rel_rows:
+                    bucket = kind_map.get(str(relkind), "other_relations")
+                    found.setdefault(str(schema), {}).setdefault(bucket, []).append(str(relname))
+
+                # 4. User-defined functions & procedures
+                proc_rows = conn.execute(
+                    text(
+                        "SELECT n.nspname, p.proname "
+                        "FROM pg_catalog.pg_proc p "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, p.proname"
+                    )
+                ).all()
+                for schema, proname in proc_rows:
+                    found.setdefault(str(schema), {}).setdefault("functions", []).append(str(proname))
+
+                # 5. User-defined types, domains, enums, ranges, standalone composites
+                type_rows = conn.execute(
+                    text(
+                        "SELECT n.nspname, t.typname, t.typtype "
+                        "FROM pg_catalog.pg_type t "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+                        "LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "AND t.typtype IN ('d', 'e', 'r', 'm', 'c') "
+                        "AND (t.typtype <> 'c' OR c.relkind = 'c') "
+                        "ORDER BY n.nspname, t.typname"
+                    )
+                ).all()
+                for schema, typname, _typtype in type_rows:
+                    found.setdefault(str(schema), {}).setdefault("types", []).append(str(typname))
+        except Exception as exc:
+            raise RuntimeError(
+                f"Fail-closed: unable to inspect PostgreSQL catalog for emptiness: {type(exc).__name__}: {exc}"
+            ) from exc
+        return found
+
+    try:
+        insp = sa_inspect(engine)
+        for schema in insp.get_schema_names():
+            if not _is_user_schema(schema):
+                continue
+            tables = sorted(insp.get_table_names(schema=schema))
+            views = sorted(insp.get_view_names(schema=schema))
+            if tables or views:
+                found[schema] = {"tables": tables, "views": views}
+    except Exception as exc:
+        raise RuntimeError(
+            f"Fail-closed: unable to inspect database schema for emptiness: {type(exc).__name__}: {exc}"
+        ) from exc
     return found
 
 
