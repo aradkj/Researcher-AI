@@ -3,10 +3,10 @@
 Fail-closed safety: refuses to run if `TEST_POSTGRES_URL` matches `DATABASE_URL`
 or does not target a database name containing `test`.
 
-Uses two isolated databases when configured:
+Uses two strictly separate isolated databases:
 - `TEST_POSTGRES_URL`: ordinary PG integration, rollback, terminal snapshot & multiprocessing.
 - `TEST_POSTGRES_MIGRATION_URL`: genuinely EMPTY DB for Alembic migration certification
-  (falls back to `TEST_POSTGRES_URL` only if unset).
+  (required explicitly; never falls back to `TEST_POSTGRES_URL`).
 """
 
 from __future__ import annotations
@@ -228,24 +228,46 @@ def pg_engine() -> Generator[Any, None, None]:
     dispose_engine()
 
 
+SYSTEM_PG_SCHEMAS = frozenset({"pg_catalog", "information_schema", "pg_toast"})
+
+
+def _is_user_schema(name: str) -> bool:
+    low = (name or "").lower()
+    if low in SYSTEM_PG_SCHEMAS:
+        return False
+    return not (low.startswith("pg_temp_") or low.startswith("pg_toast_temp_"))
+
+
+def find_non_empty_user_objects(engine: Any) -> dict[str, dict[str, list[str]]]:
+    """Return any tables or views found across ALL non-system schemas."""
+    insp = sa_inspect(engine)
+    found: dict[str, dict[str, list[str]]] = {}
+    for schema in insp.get_schema_names():
+        if not _is_user_schema(schema):
+            continue
+        tables = sorted(insp.get_table_names(schema=schema))
+        views = sorted(insp.get_view_names(schema=schema))
+        if tables or views:
+            found[schema] = {"tables": tables, "views": views}
+    return found
+
+
 @pytest.fixture()
 def pg_empty_migration_engine() -> Generator[Any, None, None]:
     """Genuinely EMPTY isolated PostgreSQL fixture for Alembic migration certification.
 
     Never falls back to `TEST_POSTGRES_URL`, never calls `create_all`, and refuses
-    to run if ANY table or view already exists in the schema.
+    to run if ANY table or view already exists in ANY user schema.
     """
     validate_distinct_postgres_targets(PG_URL, PG_MIGRATION_URL)
     dispose_engine()
     engine = init_engine(PG_MIGRATION_URL)
-    insp = sa_inspect(engine)
-    existing_tables = sorted(insp.get_table_names())
-    existing_views = sorted(insp.get_view_names())
-    if existing_tables or existing_views:
+    non_empty = find_non_empty_user_objects(engine)
+    if non_empty:
         dispose_engine()
         raise RuntimeError(
-            "Migration certification requires a genuinely empty database; "
-            f"found tables={existing_tables}, views={existing_views}"
+            "Migration certification requires a genuinely empty database across all user schemas; "
+            f"found objects={non_empty}"
         )
     yield engine
     dispose_engine()
