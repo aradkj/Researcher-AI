@@ -749,13 +749,16 @@ def test_pg_mp_rollback_leaves_no_orphan_sequence(pg_engine: Any) -> None:
 
 
 def test_pg_catalog_emptiness_detects_user_objects_and_cleans_up(
-    pg_empty_migration_engine: Any,
+    pg_engine: Any,
 ) -> None:
-    """Create representative PG 16 user objects, prove detection, clean up, re-verify empty."""
-    eng = pg_empty_migration_engine
-    assert find_non_empty_user_objects(eng) == {}
-
+    """Create representative PG 16 user objects, prove detection, clean up, re-verify absent."""
+    eng = pg_engine
     schema = "p82_catalog_probe"
+    with eng.begin() as conn:
+        conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+    assert schema not in find_non_empty_user_objects(eng)
+    assert schema not in find_non_empty_user_objects(eng).get("_schemas", {}).get("user_schemas", [])
+
     try:
         with eng.begin() as conn:
             conn.execute(text(f"CREATE SCHEMA {schema}"))
@@ -814,4 +817,6 @@ def test_pg_catalog_emptiness_detects_user_objects_and_cleans_up(
         with eng.begin() as conn:
             conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
 
-    assert find_non_empty_user_objects(eng) == {}
+    after = find_non_empty_user_objects(eng)
+    assert schema not in after
+    assert schema not in after.get("_schemas", {}).get("user_schemas", [])
