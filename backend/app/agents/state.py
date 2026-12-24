@@ -173,6 +173,8 @@ class ResearchGraphState(TypedDict, total=False):
     duplicate_findings_removed: int
     truncated_sources_count: int
     truncation_metrics: dict[str, Any]
+    extracted_source_hashes: dict[str, str]
+    skipped_extraction_sources_count: int
     extraction_failures: list[str]
     excerpt_retries: int
     excerpt_retry_succeeded: int

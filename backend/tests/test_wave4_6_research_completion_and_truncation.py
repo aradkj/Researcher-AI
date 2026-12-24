@@ -308,9 +308,11 @@ async def test_evidence_extraction_truncation_metrics_and_idempotent_resume() ->
     # Complete source list remains intact (not mutated/truncated)
     assert len(out1["sources"]) == 12
 
-    # Simulated checkpoint resume must NOT double-count omissions
+    # On Iteration 2 / resume, previously extracted sources (0..9) are skipped by content hash
+    # and the remaining 2 unextracted sources (10..11) are processed — leaving 0 omitted.
     out2 = await node({**base_state, **out1, "events": [], "stage_history": []})
-    assert out2["truncation_metrics"]["evidence_extraction"]["omitted_count"] == 2
+    assert out2["truncation_metrics"]["evidence_extraction"]["selected_count"] == 2
+    assert out2["truncation_metrics"]["evidence_extraction"]["omitted_count"] == 0
 
 
 @pytest.mark.asyncio

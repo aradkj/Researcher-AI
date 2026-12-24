@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 from typing import Any
 
 from pydantic import ValidationError
@@ -41,6 +42,12 @@ _MAX_EXCERPT_RETRIES_PER_SOURCE = 3
 _MAX_EXTRACTED_SOURCES = 10
 
 
+def _source_content_hash(source: CollectedSource) -> str:
+    """Deterministic fingerprint of the usable text for change detection across iterations."""
+    raw = str(source.get("extracted_content") or source.get("snippet") or "").strip()
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _select_best_chunk(claim: str, chunks: list[SourceChunk]) -> SourceChunk:
     """Pick the single chunk from this source with highest token overlap with `claim`."""
     if len(chunks) <= 1:
@@ -62,9 +69,23 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             for s in sources
             if s.get("status") != "blocked" and (s.get("extracted_content") or s.get("snippet"))
         ]
+        extracted_hashes: dict[str, str] = dict(state.get("extracted_source_hashes") or {})
+        pending_usable: list[CollectedSource] = []
+        skipped_already_extracted = 0
+        for s in usable:
+            s_url = str(s.get("final_url") or s.get("url") or "").strip()
+            s_canon = str(s.get("canonical_url") or s_url)
+            s_id = str(s.get("source_id") or stable_id("src", s_canon))
+            s["source_id"] = s_id
+            s_hash = _source_content_hash(s)
+            if extracted_hashes.get(s_id) == s_hash:
+                skipped_already_extracted += 1
+            else:
+                pending_usable.append(s)
+
         truncation_metrics: dict[str, Any] = dict(state.get("truncation_metrics") or {})
-        selected_usable = usable[:_MAX_EXTRACTED_SOURCES]
-        omitted_sources_count = max(0, len(usable) - len(selected_usable))
+        selected_usable = pending_usable[:_MAX_EXTRACTED_SOURCES]
+        omitted_sources_count = max(0, len(pending_usable) - len(selected_usable))
         truncation_metrics["evidence_extraction"] = {
             "stage": "evidence_extraction",
             "eligible_count": len(usable),
@@ -82,7 +103,49 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             )
             return {
                 "sources": sources,
+                "extracted_source_hashes": extracted_hashes,
+                "skipped_extraction_sources_count": int(
+                    state.get("skipped_extraction_sources_count", 0)
+                ),
                 "truncation_metrics": truncation_metrics,
+                "current_stage": "evidence_extraction",
+                "progress": 64,
+                "stage_history": [*state.get("stage_history", []), "evidence_extraction"],
+                "events": [*state.get("events", []), ev],
+            }
+
+        if not selected_usable and skipped_already_extracted > 0:
+            ev = await notify(
+                deps,
+                "evidence_extraction",
+                "info",
+                (
+                    f"Skipped redundant evidence extraction: all {skipped_already_extracted} "
+                    "usable source(s) already extracted with unchanged content."
+                ),
+                64,
+                {
+                    "extraction_skipped": True,
+                    "skipped_already_extracted_count": skipped_already_extracted,
+                    "new_sources_to_extract": 0,
+                    "total_findings": len(state.get("findings", [])),
+                },
+            )
+            return {
+                "sources": sources,
+                "extracted_source_hashes": extracted_hashes,
+                "skipped_extraction_sources_count": (
+                    int(state.get("skipped_extraction_sources_count", 0))
+                    + skipped_already_extracted
+                ),
+                "truncation_metrics": truncation_metrics,
+                "verbatim_exact_quotes_count": int(state.get("verbatim_exact_quotes_count", 0)),
+                "normalized_quotes_count": int(state.get("normalized_quotes_count", 0)),
+                "verified_quotes_count": int(state.get("verified_quotes_count", 0)),
+                "exact_quotes_count": int(state.get("exact_quotes_count", 0)),
+                "approximate_quotes_count": int(state.get("approximate_quotes_count", 0)),
+                "rejected_quotes_count": int(state.get("rejected_quotes_count", 0)),
+                "quote_metric_records": dict(state.get("quote_metric_records") or {}),
                 "current_stage": "evidence_extraction",
                 "progress": 64,
                 "stage_history": [*state.get("stage_history", []), "evidence_extraction"],
@@ -343,6 +406,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                 source["extraction_status"] = "completed"
             else:
                 source["extraction_status"] = "partial"
+            extracted_hashes[src_id] = _source_content_hash(source)
 
         # Semantic deduplication preserving independent corroboration & NEVER merging contradictions
         deduped_raw, removed_now, det_contradictions = deduplicate_findings(
@@ -397,6 +461,11 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             "duplicate_findings_removed": total_removed,
             "truncated_sources_count": truncated_count,
             "truncation_metrics": truncation_metrics,
+            "extracted_source_hashes": extracted_hashes,
+            "skipped_extraction_sources_count": (
+                int(state.get("skipped_extraction_sources_count", 0))
+                + skipped_already_extracted
+            ),
             "extraction_failures": extraction_failures,
             "excerpt_retries": excerpt_retries,
             "excerpt_retry_succeeded": excerpt_retry_succeeded,
