@@ -1000,5 +1000,5 @@ def test_p701_persist_terminal_state_preserves_diagnostics_on_failed_exit(isolat
         assert reloaded is not None
         assert reloaded.status == "failed"
         assert reloaded.execution_diagnostics["terminal"]["execution_status"] == "failed"
-        assert reloaded.execution_diagnostics["terminal"]["stop_reason"] == "search_failed"
+        assert reloaded.execution_diagnostics["terminal"]["stop_reason"] == "workflow_failed"
 

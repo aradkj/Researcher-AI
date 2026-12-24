@@ -730,6 +730,7 @@ class OllamaClient:
         *,
         temperature: float = 0.2,
         json_mode: bool = False,
+        think: bool | None = None,
         timeout_seconds: int | None = None,
     ) -> OllamaGenerationResult:
         """Send a non-streaming chat completion request to Ollama."""
@@ -753,6 +754,11 @@ class OllamaClient:
         }
         if json_mode:
             payload["format"] = "json"
+            # Disable hidden reasoning tokens by default in structured JSON mode so
+            # thinking models (e.g. qwen3.5) do not stall or return empty/corrupt JSON.
+            payload["think"] = False if think is None else think
+        elif think is not None:
+            payload["think"] = think
 
         effective_timeout = float(timeout_seconds or self.timeout_seconds)
         start = time.perf_counter()

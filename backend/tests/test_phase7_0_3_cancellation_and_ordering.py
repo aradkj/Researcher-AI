@@ -106,9 +106,10 @@ def test_p703_finalize_timeout_and_unexpected_exception_outcomes() -> None:
         duration_ms=30000,
         final_state=None,
         failure_msg="Research task exceeded execution timeout.",
+        stop_reason="execution_timeout",
     )
     assert timeout_diag["terminal"]["execution_status"] == "failed"
-    assert timeout_diag["terminal"]["stop_reason"] == "search_failed"
+    assert timeout_diag["terminal"]["stop_reason"] == "execution_timeout"
     assert "timeout" in timeout_diag["terminal"]["completion_summary"].lower()
 
     exc_diag = finalize_execution_diagnostics(

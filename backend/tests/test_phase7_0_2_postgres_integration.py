@@ -331,6 +331,94 @@ def find_non_empty_user_objects(engine: Any) -> dict[str, dict[str, list[str]]]:
                 ).all()
                 for schema, typname, _typtype in type_rows:
                     found.setdefault(str(schema), {}).setdefault("types", []).append(str(typname))
+
+                # 6. Additional schema-scoped persistent user-created catalog objects
+                # (excludes pg_catalog, information_schema, pg_toast, and temp schemas)
+                schema_object_queries = [
+                    (
+                        "operators",
+                        "SELECT n.nspname, o.oprname FROM pg_catalog.pg_operator o "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, o.oprname",
+                    ),
+                    (
+                        "collations",
+                        "SELECT n.nspname, c.collname FROM pg_catalog.pg_collation c "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, c.collname",
+                    ),
+                    (
+                        "opclasses",
+                        "SELECT n.nspname, oc.opcname FROM pg_catalog.pg_opclass oc "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = oc.opcnamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, oc.opcname",
+                    ),
+                    (
+                        "opfamilies",
+                        "SELECT n.nspname, ofm.opfname FROM pg_catalog.pg_opfamily ofm "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = ofm.opfnamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, ofm.opfname",
+                    ),
+                    (
+                        "ts_configs",
+                        "SELECT n.nspname, tc.cfgname FROM pg_catalog.pg_ts_config tc "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = tc.cfgnamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, tc.cfgname",
+                    ),
+                    (
+                        "ts_dicts",
+                        "SELECT n.nspname, td.dictname FROM pg_catalog.pg_ts_dict td "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = td.dictnamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, td.dictname",
+                    ),
+                    (
+                        "conversions",
+                        "SELECT n.nspname, cv.conname FROM pg_catalog.pg_conversion cv "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = cv.connamespace "
+                        "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') "
+                        "AND n.nspname NOT LIKE 'pg_temp_%' AND n.nspname NOT LIKE 'pg_toast_temp_%' "
+                        "ORDER BY n.nspname, cv.conname",
+                    ),
+                ]
+                for bucket, sql in schema_object_queries:
+                    for schema, obj_name in conn.execute(text(sql)).all():
+                        found.setdefault(str(schema), {}).setdefault(bucket, []).append(str(obj_name))
+
+                # 7. Database-global persistent user-created objects (empty on fresh PG 16 DBs)
+                global_object_queries = [
+                    (
+                        "foreign_data_wrappers",
+                        "SELECT fdwname FROM pg_catalog.pg_foreign_data_wrapper ORDER BY fdwname",
+                    ),
+                    (
+                        "foreign_servers",
+                        "SELECT srvname FROM pg_catalog.pg_foreign_server ORDER BY srvname",
+                    ),
+                    (
+                        "event_triggers",
+                        "SELECT evtname FROM pg_catalog.pg_event_trigger ORDER BY evtname",
+                    ),
+                    (
+                        "publications",
+                        "SELECT pubname FROM pg_catalog.pg_publication ORDER BY pubname",
+                    ),
+                ]
+                for bucket, sql in global_object_queries:
+                    names = [str(r[0]) for r in conn.execute(text(sql)).all()]
+                    if names:
+                        found.setdefault("_global", {})[bucket] = names
         except Exception as exc:
             raise RuntimeError(
                 f"Fail-closed: unable to inspect PostgreSQL catalog for emptiness: {type(exc).__name__}: {exc}"
@@ -658,3 +746,72 @@ def test_pg_mp_rollback_leaves_no_orphan_sequence(pg_engine: Any) -> None:
     with db_session() as db:
         row = db.get(TaskEventSequence, tid)
         assert row is not None and row.last_seq == 2
+
+
+def test_pg_catalog_emptiness_detects_user_objects_and_cleans_up(
+    pg_empty_migration_engine: Any,
+) -> None:
+    """Create representative PG 16 user objects, prove detection, clean up, re-verify empty."""
+    eng = pg_empty_migration_engine
+    assert find_non_empty_user_objects(eng) == {}
+
+    schema = "p82_catalog_probe"
+    try:
+        with eng.begin() as conn:
+            conn.execute(text(f"CREATE SCHEMA {schema}"))
+            conn.execute(text(f"CREATE TABLE {schema}.probe_tbl (id INT PRIMARY KEY)"))
+            conn.execute(
+                text(
+                    f"CREATE TABLE {schema}.probe_part (id INT) PARTITION BY RANGE (id)"
+                )
+            )
+            conn.execute(text(f"CREATE VIEW {schema}.probe_view AS SELECT 1 AS x"))
+            conn.execute(
+                text(f"CREATE MATERIALIZED VIEW {schema}.probe_mv AS SELECT 1 AS x")
+            )
+            conn.execute(text(f"CREATE SEQUENCE {schema}.probe_seq"))
+            conn.execute(
+                text(
+                    f"CREATE FUNCTION {schema}.probe_fn(a INT, b INT) RETURNS INT "
+                    "LANGUAGE SQL IMMUTABLE AS $$ SELECT a + b $$"
+                )
+            )
+            conn.execute(
+                text(
+                    f"CREATE PROCEDURE {schema}.probe_proc() "
+                    "LANGUAGE SQL AS $$ SELECT 1 $$"
+                )
+            )
+            conn.execute(text(f"CREATE TYPE {schema}.probe_enum AS ENUM ('a', 'b')"))
+            conn.execute(
+                text(f"CREATE DOMAIN {schema}.probe_dom AS INT CHECK (VALUE > 0)")
+            )
+            conn.execute(
+                text(f"CREATE TYPE {schema}.probe_comp AS (k TEXT, v INT)")
+            )
+            conn.execute(
+                text(
+                    f"CREATE OPERATOR {schema}.===+ "
+                    f"(LEFTARG = INT, RIGHTARG = INT, FUNCTION = {schema}.probe_fn)"
+                )
+            )
+
+        found = find_non_empty_user_objects(eng)
+        assert schema in found.get("_schemas", {}).get("user_schemas", [])
+        s = found[schema]
+        assert "probe_tbl" in s.get("tables", [])
+        assert "probe_part" in s.get("partitioned_tables", [])
+        assert "probe_view" in s.get("views", [])
+        assert "probe_mv" in s.get("materialized_views", [])
+        assert "probe_seq" in s.get("sequences", [])
+        assert "probe_fn" in s.get("functions", [])
+        assert "probe_proc" in s.get("functions", [])
+        assert "probe_enum" in s.get("types", [])
+        assert "probe_dom" in s.get("types", [])
+        assert "probe_comp" in s.get("types", [])
+        assert "===+" in s.get("operators", [])
+    finally:
+        with eng.begin() as conn:
+            conn.execute(text(f"DROP SCHEMA IF EXISTS {schema} CASCADE"))
+
+    assert find_non_empty_user_objects(eng) == {}

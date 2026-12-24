@@ -21,7 +21,13 @@ from app.agents.checkpointer import (
 from app.agents.graph import ResearchGraphDeps, build_research_graph
 from app.agents.prompts.templates import SYSTEM_RESEARCHER
 from app.core.config import get_settings
-from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.exceptions import (
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    OllamaTransportError,
+    ValidationAppError,
+)
 from app.core.logging import get_logger
 from app.db.models import (
     Agent,
@@ -34,7 +40,13 @@ from app.db.models import (
 from app.db.repositories.repositories import AgentRepository, ReportRepository, TaskRepository
 from app.db.session import db_session
 from app.integrations.ollama.client import OllamaClient
-from app.integrations.search.providers import ProviderRateLimiter, build_search_provider
+from app.integrations.search.providers import (
+    ProviderRateLimiter,
+    ProviderRateLimitError,
+    SearchAuthError,
+    SearchTransientError,
+    build_search_provider,
+)
 from app.schemas.api import ResearchTaskCreateRequest
 from app.services.event_service import (
     EventEnvelope,
@@ -611,6 +623,25 @@ def delete_task_with_cleanup(db: Session, task_id: str) -> dict[str, Any]:
     return {"deleted_files": deleted_files, "skipped_files": skipped_files}
 
 
+def _classify_failure_stop_reason(exc: BaseException | None) -> str:
+    """Map an uncaught task execution exception to an explicit terminal stop reason."""
+    if isinstance(exc, asyncio.CancelledError):
+        return "cancelled"
+    if isinstance(exc, TimeoutError):
+        return "execution_timeout"
+    if isinstance(exc, OllamaTransportError):
+        return "model_failed"
+    if isinstance(exc, (SearchAuthError, SearchTransientError, ProviderRateLimitError)):
+        return "search_failed"
+    if isinstance(exc, ExternalServiceError):
+        if exc.service == "ollama":
+            return "model_failed"
+        if exc.service in {"duckduckgo", "tavily", "brave", "search"}:
+            return "search_failed"
+        return "provider_failed"
+    return "workflow_failed"
+
+
 def finalize_execution_diagnostics(
     *,
     task_id: str,
@@ -618,13 +649,14 @@ def finalize_execution_diagnostics(
     duration_ms: int,
     final_state: dict[str, Any] | None = None,
     failure_msg: str | None = None,
+    stop_reason: str | None = None,
     rate_limiter: ProviderRateLimiter | None = None,
     existing_diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Idempotently build and finalize the authoritative v1.0 execution diagnostics snapshot.
 
     Always preserves task-scoped rate-limiter metrics even when direct cancellation
-    interrupts execution before LangGraph returns a `final_state`.
+    or timeout interrupts execution before LangGraph returns a `final_state`.
     """
     merged: dict[str, Any] = {}
     if isinstance(existing_diagnostics, dict):
@@ -641,9 +673,14 @@ def finalize_execution_diagnostics(
 
     merged["schema_version"] = "1.0"
     stop_reason_val = str(
-        (final_state or {}).get("stop_reason")
+        stop_reason
+        or (final_state or {}).get("stop_reason")
         or (merged.get("terminal") or {}).get("stop_reason")
-        or ("cancelled" if final_status == "cancelled" else ("search_failed" if final_status == "failed" else ""))
+        or (
+            "cancelled"
+            if final_status == "cancelled"
+            else ("workflow_failed" if final_status == "failed" else "")
+        )
     )
     research_outcome_val = str(
         (final_state or {}).get("research_outcome")
@@ -689,6 +726,7 @@ def _persist_terminal_state(
     duration_ms: int,
     final_state: dict[str, Any] | None,
     finalized_diagnostics: dict[str, Any] | None = None,
+    stop_reason: str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Backward-compatible wrapper returning `(report_id, pending_file_payload)`."""
     report_id, file_payload, _ = _persist_terminal_state_with_diagnostics(
@@ -701,6 +739,7 @@ def _persist_terminal_state(
         duration_ms=duration_ms,
         final_state=final_state,
         finalized_diagnostics=finalized_diagnostics,
+        stop_reason=stop_reason,
     )
     return report_id, file_payload
 
@@ -716,6 +755,7 @@ def _persist_terminal_state_with_diagnostics(
     duration_ms: int,
     final_state: dict[str, Any] | None,
     finalized_diagnostics: dict[str, Any] | None = None,
+    stop_reason: str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, dict[str, Any]]:
     """Commit task, execution, sources, findings, session, and report DB rows FIRST.
 
@@ -755,9 +795,14 @@ def _persist_terminal_state_with_diagnostics(
                     exec_diag[k] = v
         exec_diag["schema_version"] = "1.0"
         stop_reason_val = str(
-            (final_state or {}).get("stop_reason")
+            stop_reason
+            or (final_state or {}).get("stop_reason")
             or (exec_diag.get("terminal") or {}).get("stop_reason")
-            or ("cancelled" if final_status == "cancelled" else ("search_failed" if final_status == "failed" else ""))
+            or (
+                "cancelled"
+                if final_status == "cancelled"
+                else ("workflow_failed" if final_status == "failed" else "")
+            )
         )
         research_outcome_val = str(
             (final_state or {}).get("research_outcome")
@@ -1051,6 +1096,7 @@ async def _execute_research_task(
     provider_name = ""
     final_state: dict[str, Any] | None = None
     failure_msg: str | None = None
+    failure_stop_reason: str | None = None
     final_status = "failed"
     title = ""
     model_name = ""
@@ -1252,13 +1298,16 @@ async def _execute_research_task(
     except asyncio.CancelledError:
         final_status = "cancelled"
         failure_msg = None
+        failure_stop_reason = "cancelled"
     except TimeoutError:
         final_status = "failed"
         failure_msg = "Research task exceeded execution timeout."
+        failure_stop_reason = "execution_timeout"
     except Exception as exc:
         logger.exception("research_task_failed", task_id=task_id, error=str(exc))
         final_status = "failed"
         failure_msg = str(exc)
+        failure_stop_reason = _classify_failure_stop_reason(exc)
     finally:
         if acquired:
             research_sem.release()
@@ -1266,13 +1315,14 @@ async def _execute_research_task(
     duration_ms = int((time.perf_counter() - start_ts) * 1000)
 
     # P7.2-AUD-01: Finalize task-scoped rate-limiter metrics and merge into authoritative
-    # diagnostics envelope EVEN when direct cancellation leaves `final_state` as None.
+    # diagnostics envelope EVEN when direct cancellation or timeout leaves `final_state` as None.
     finalized_diagnostics = finalize_execution_diagnostics(
         task_id=task_id,
         final_status=final_status,
         duration_ms=duration_ms,
         final_state=final_state,
         failure_msg=failure_msg,
+        stop_reason=failure_stop_reason,
         rate_limiter=execution_manager.get_rate_limiter(),
     )
     if final_state is not None:
@@ -1291,6 +1341,7 @@ async def _execute_research_task(
             duration_ms=duration_ms,
             final_state=final_state,
             finalized_diagnostics=finalized_diagnostics,
+            stop_reason=failure_stop_reason,
         )
     )
     report_id: str | None = None

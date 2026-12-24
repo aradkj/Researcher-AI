@@ -12,6 +12,10 @@ StopReason = Literal[
     "no_new_queries",
     "provider_unconfigured",
     "search_failed",
+    "model_failed",
+    "provider_failed",
+    "execution_timeout",
+    "workflow_failed",
     "cancelled",
 ]
 ResearchOutcome = Literal[
