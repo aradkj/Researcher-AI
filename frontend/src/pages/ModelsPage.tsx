@@ -7,6 +7,7 @@ import {
   Empty,
   Input,
   message,
+  Select,
   Space,
   Table,
   Tag,
@@ -25,6 +26,7 @@ export function ModelsPage() {
   const [error, setError] = useState<string | null>(null);
   const [connTesting, setConnTesting] = useState(false);
   const [prompt, setPrompt] = useState("Reply with one concise sentence confirming you are operational.");
+  const [selectedTestModel, setSelectedTestModel] = useState<string | undefined>(undefined);
   const [inferTesting, setInferTesting] = useState(false);
   const [inferResult, setInferResult] = useState<ModelTestResult | null>(null);
 
@@ -34,6 +36,12 @@ export function ModelsPage() {
     try {
       const res = await api.getModels();
       setStatus(res);
+      setSelectedTestModel((prev) => {
+        const available = res.models.filter((m) => m.is_available).map((m) => m.name);
+        if (prev && available.includes(prev)) return prev;
+        if (res.active_model && available.includes(res.active_model)) return res.active_model;
+        return available[0];
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load models.");
     } finally {
@@ -72,12 +80,16 @@ export function ModelsPage() {
     }
   };
 
-  const handleTestInference = async () => {
+  const handleTestInference = async (targetOverride?: string) => {
+    const targetModel = targetOverride || selectedTestModel || status?.active_model || undefined;
+    if (targetOverride) {
+      setSelectedTestModel(targetOverride);
+    }
     setInferTesting(true);
     setInferResult(null);
     try {
       const res = await api.testModelInference({
-        model_name: status?.active_model,
+        model_name: targetModel,
         prompt,
       });
       setInferResult(res);
@@ -92,6 +104,9 @@ export function ModelsPage() {
       setInferTesting(false);
     }
   };
+
+  const loadedNames = new Set((status?.running_models ?? []).map((rm) => rm.name));
+  const availableModels = (status?.models ?? []).filter((m) => m.is_available);
 
   return (
     <Space direction="vertical" size="large" style={{ width: "100%" }}>
@@ -143,9 +158,10 @@ export function ModelsPage() {
                   title: "Model Name",
                   dataIndex: "name",
                   render: (name: string, rec) => (
-                    <Space>
+                    <Space wrap>
                       <Text strong>{name}</Text>
                       {rec.is_default && <Tag color="blue">DEFAULT</Tag>}
+                      {loadedNames.has(name) && <Tag color="green">LOADED</Tag>}
                     </Space>
                   ),
                 },
@@ -162,15 +178,26 @@ export function ModelsPage() {
                 { title: "Last Verified", dataIndex: "last_verified_at", width: 180, render: formatDateTime },
                 {
                   title: "Action",
-                  width: 120,
-                  render: (_, rec) =>
-                    rec.is_default ? (
-                      <Tag color="success">Active</Tag>
-                    ) : (
-                      <Button size="small" onClick={() => void handleSelectModel(rec.name)}>
-                        Set Default
+                  width: 210,
+                  render: (_, rec) => (
+                    <Space size="small">
+                      {rec.is_default ? (
+                        <Tag color="success">Active</Tag>
+                      ) : (
+                        <Button size="small" onClick={() => void handleSelectModel(rec.name)}>
+                          Set Default
+                        </Button>
+                      )}
+                      <Button
+                        size="small"
+                        icon={<ThunderboltOutlined />}
+                        disabled={!status.ollama_connected || !rec.is_available || inferTesting}
+                        onClick={() => void handleTestInference(rec.name)}
+                      >
+                        Test
                       </Button>
-                    ),
+                    </Space>
+                  ),
                 },
               ]}
             />
@@ -227,6 +254,17 @@ export function ModelsPage() {
 
           <Card title="Live Inference Test" size="small">
             <Space direction="vertical" style={{ width: "100%" }}>
+              <Select
+                aria-label="Target Model for Inference Test"
+                style={{ width: "100%", maxWidth: 420 }}
+                placeholder="Select a discovered model to test"
+                value={selectedTestModel}
+                onChange={(val) => setSelectedTestModel(val)}
+                options={availableModels.map((m) => ({
+                  label: `${m.name}${m.is_default ? " (default)" : ""}${loadedNames.has(m.name) ? " • loaded" : ""}`,
+                  value: m.name,
+                }))}
+              />
               <Input.TextArea
                 rows={2}
                 value={prompt}
@@ -237,10 +275,10 @@ export function ModelsPage() {
                 type="primary"
                 icon={<ThunderboltOutlined />}
                 loading={inferTesting}
-                disabled={!status.ollama_connected || !status.active_model}
+                disabled={!status.ollama_connected || !(selectedTestModel || status.active_model)}
                 onClick={() => void handleTestInference()}
               >
-                Run Test Inference ({status.active_model || "none"})
+                Run Test Inference ({selectedTestModel || status.active_model || "none"})
               </Button>
               {inferResult && (
                 <Alert
