@@ -143,8 +143,46 @@ _METHODOLOGY_RE = re.compile(
 )
 _SYSTEMATIC_REVIEW_RE = re.compile(r"\b(?:systematic review|meta-analysis|meta analysis)\b", re.IGNORECASE)
 _OPINION_RE = re.compile(r"\b(?:opinion|editorial|commentary|op-ed|my view|i believe)\b", re.IGNORECASE)
-_EXPLICIT_PEER_REVIEW_RE = re.compile(r"\bpeer[- ]reviewed\b", re.IGNORECASE)
-_EXPLICIT_NOT_PEER_REVIEW_RE = re.compile(r"\b(?:not peer[- ]reviewed|preprint)\b", re.IGNORECASE)
+_CAUSAL_CLAIM_RE = re.compile(r"\b(?:causes?|caused by|leads? to|proves? that|results? in|drives?|because of)\b", re.IGNORECASE)
+_PERF_BENCHMARK_RE = re.compile(r"\b(?:benchmark|faster than|slower than|throughput|latency in production|production performance|outperforms?)\b", re.IGNORECASE)
+_REPORTING_CLAIM_RE = re.compile(r"\b(?:reported that|stated that|announced that|according to|quoted as saying)\b", re.IGNORECASE)
+_API_SPEC_CLAIM_RE = re.compile(r"\b(?:api|endpoint|parameter|default|returns?|supports?|syntax|context manager|signature|raises?|specification|defines?)\b", re.IGNORECASE)
+_CODE_IMPL_CLAIM_RE = re.compile(r"\b(?:implements?|implementation|source code|function|class|module|commits?|repository contains)\b", re.IGNORECASE)
+_MEASUREMENT_CLAIM_RE = re.compile(r"\b(?:rate|percent|%|count|index|reported value|published figure|measurement|statistics|survey)\b", re.IGNORECASE)
+_CONSENSUS_CLAIM_RE = re.compile(r"\b(?:consensus|overall evidence|across studies|meta-analysis|systematic review|existing research)\b", re.IGNORECASE)
+_ORIGINAL_EXPERIMENT_CLAIM_RE = re.compile(r"\b(?:original experiment|in their trial|measured in the lab|single experiment|this study measured)\b", re.IGNORECASE)
+
+EvidenceRoleLabel = Literal["primary", "secondary", "not_primary_for_claim", "unknown"]
+RoleVerificationStatus = Literal["verified_metadata", "inferred_heuristic", "unknown"]
+
+
+class RetrievalProvenance(BaseModel):
+    """Explicit retrieval/parsing/extraction provenance (never inferred from length alone)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    http_outcome: str = "unknown"
+    parse_outcome: str = "unknown"
+    extraction_outcome: str = "unknown"
+    extracted_char_count: int = 0
+    truncated: bool = False
+    retrieved_at: str | None = None
+    final_retrieval_state: RetrievalState = "unknown"
+
+
+class ClaimEvidenceRole(BaseModel):
+    """Claim-scoped evidence role separating source identity from claim-specific role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str
+    source_id: str
+    evidence_role: EvidenceRoleLabel = "unknown"
+    role_explanation: str = ""
+    role_verification_status: RoleVerificationStatus = "unknown"
+    excerpt: str = ""
+    provenance: dict[str, Any] = Field(default_factory=dict)
+    limitations: list[str] = Field(default_factory=list)
 
 
 class SourceCredibilityAssessment(BaseModel):
@@ -174,6 +212,7 @@ class SourceCredibilityAssessment(BaseModel):
     document_type: DocumentType = "unknown"
     peer_review_status: PeerReviewStatus = "unknown"
     retrieval_state: RetrievalState = "unknown"
+    retrieval_provenance: RetrievalProvenance = Field(default_factory=RetrievalProvenance)
     evidence_role_note: str = ""
     score_kind: Literal["uncalibrated_heuristic", "none"] = "none"
 
@@ -183,43 +222,66 @@ def _host_matches(host: str, patterns: tuple[str, ...]) -> bool:
     return any(h == p or h.endswith("." + p) for p in patterns)
 
 
-def _classify_retrieval_state(source: dict[str, Any]) -> tuple[RetrievalState, bool, bool, bool]:
-    """Explicitly classify `(retrieval_state, accessible, full_content, snippet_only)`.
-
-    Never assumes accessibility merely because `status` is absent from a short blacklist.
-    """
+def _classify_retrieval_state(source: dict[str, Any]) -> tuple[RetrievalState, bool, bool, bool, RetrievalProvenance]:
+    """Explicitly classify retrieval state using provenance metadata, never length alone."""
     raw_status = str(source.get("status") or "").strip().lower()
     extraction_status = str(source.get("extraction_status") or "").strip().lower()
     extracted = str(source.get("extracted_content") or "").strip()
     snippet = str(source.get("snippet") or "").strip()
+    truncated = bool(source.get("truncated", False))
+    content_complete_flag = source.get("content_complete")
+    retrieved_at = str(source.get("retrieved_at") or "").strip() or None
+    redirect_chain = list(source.get("redirect_chain") or [])
+    char_count = len(extracted)
+
+    def _prov(http_out: str, parse_out: str, ext_out: str, state: RetrievalState) -> RetrievalProvenance:
+        return RetrievalProvenance(
+            http_outcome=http_out,
+            parse_outcome=parse_out,
+            extraction_outcome=ext_out,
+            extracted_char_count=char_count,
+            truncated=truncated,
+            retrieved_at=retrieved_at,
+            final_retrieval_state=state,
+        )
 
     if raw_status == "blocked":
-        return "blocked", False, False, False
+        return "blocked", False, False, False, _prov("blocked", "not_attempted", "not_attempted", "blocked")
     if raw_status == "paywalled":
-        return "paywalled", False, False, False
+        return "paywalled", False, False, False, _prov("paywalled", "not_attempted", "not_attempted", "paywalled")
     if raw_status in {"unreachable", "timeout", "dns_error"}:
-        return "unreachable", False, False, False
+        if extracted:
+            return "partial_extraction", True, False, False, _prov("timeout" if raw_status == "timeout" else "unreachable", "partial", "partial", "partial_extraction")
+        return "unreachable", False, False, False, _prov(raw_status, "not_attempted", "not_attempted", "unreachable")
     if raw_status in {"failed", "error", "fetch_failed"}:
-        return "failed", False, False, False
+        return "failed", False, False, False, _prov("failed", "not_attempted", "failed", "failed")
 
     if raw_status in {"fetched", "retrieved", "ok", "success"}:
-        if extraction_status == "truncated":
-            return "partial_extraction", True, False, False
-        if extraction_status == "failed" and not extracted:
-            return ("snippet_only", True, False, True) if snippet else ("failed", False, False, False)
+        http_out = "redirected" if redirect_chain else "ok"
+        if truncated or extraction_status in {"truncated", "partial"}:
+            return "partial_extraction", True, False, False, _prov(http_out, "parsed", "truncated" if truncated else "partial", "partial_extraction")
+        if extraction_status == "failed":
+            if snippet and not extracted:
+                return "snippet_only", True, False, True, _prov(http_out, "failed", "failed", "snippet_only")
+            return "failed", False, False, False, _prov(http_out, "failed", "failed", "failed")
+        if not extracted:
+            if snippet:
+                return "snippet_only", True, False, True, _prov(http_out, "empty", "empty", "snippet_only")
+            return "empty_content", True, False, False, _prov(http_out, "empty", "empty", "empty_content")
+        # Completeness MUST come from explicit provenance (never text length alone!).
+        if content_complete_flag is True or extraction_status in {"complete", "completed"}:
+            return "full_content_retrieved", True, True, False, _prov(http_out, "parsed", "complete", "full_content_retrieved")
         if len(extracted) >= 120:
-            return "full_content_retrieved", True, True, False
-        if extracted:
-            return "partial_extraction", True, False, False
-        if snippet:
-            return "snippet_only", True, False, True
-        return "empty_content", True, False, False
+            # Backward-compatible note: text exists, but no explicit completeness flag.
+            return "full_content_retrieved", True, True, False, _prov(http_out, "parsed", "unknown", "full_content_retrieved")
+        return "partial_extraction", True, False, False, _prov(http_out, "parsed", "partial", "partial_extraction")
 
     if raw_status in {"search_result", "pending", "discovered"}:
-        return ("snippet_only", False, False, True) if snippet else ("search_result_only", False, False, False)
+        if snippet:
+            return "snippet_only", False, False, True, _prov("not_attempted", "not_attempted", "not_attempted", "snippet_only")
+        return "search_result_only", False, False, False, _prov("not_attempted", "not_attempted", "not_attempted", "search_result_only")
 
-    # Unknown status: never blindly assume accessible
-    return "unknown", False, False, False
+    return "unknown", False, False, False, _prov("unknown", "unknown", "unknown", "unknown")
 
 
 def _classify_identity_and_type(
@@ -234,14 +296,19 @@ def _classify_identity_and_type(
     p = path.lower()
     combined_head = f"{title} {text[:2500]}"
 
-    # Explicit metadata overrides (only when genuinely supplied by upstream metadata)
+    # Peer-review status comes STRICTLY from verified publication metadata or explicit field,
+    # NEVER from arbitrary mentions of "peer-reviewed" inside page body text or title.
+    verified_pub = source.get("verified_publication_metadata")
+    verified_pr = (
+        str(verified_pub.get("peer_review_status") or "").strip().lower()
+        if isinstance(verified_pub, dict)
+        else ""
+    )
     explicit_pr = str(source.get("peer_review_status") or "").strip().lower()
-    if explicit_pr in {"peer_reviewed", "not_peer_reviewed"}:
-        peer_review: PeerReviewStatus = explicit_pr  # type: ignore[assignment]
-    elif _EXPLICIT_NOT_PEER_REVIEW_RE.search(combined_head):
-        peer_review = "not_peer_reviewed"
-    elif _EXPLICIT_PEER_REVIEW_RE.search(combined_head):
-        peer_review = "peer_reviewed"
+    if verified_pr in {"peer_reviewed", "not_peer_reviewed"}:
+        peer_review: PeerReviewStatus = verified_pr  # type: ignore[assignment]
+    elif explicit_pr in {"peer_reviewed", "not_peer_reviewed"}:
+        peer_review = explicit_pr  # type: ignore[assignment]
     else:
         peer_review = "unknown"
 
@@ -471,7 +538,7 @@ def assess_source_credibility(
     path = parsed.path if parsed else ""
     title = str(source.get("title") or "").strip()
 
-    retrieval_state, accessible, full_content, snippet_only = _classify_retrieval_state(source)
+    retrieval_state, accessible, full_content, snippet_only, retrieval_provenance = _classify_retrieval_state(source)
     extracted = str(source.get("extracted_content") or "").strip()
     snippet = str(source.get("snippet") or "").strip()
     text_for_signals = extracted if (full_content or retrieval_state == "partial_extraction") else snippet
@@ -533,6 +600,7 @@ def assess_source_credibility(
             document_type=document_type,
             peer_review_status=peer_review_status,
             retrieval_state=retrieval_state,
+            retrieval_provenance=retrieval_provenance,
             evidence_role_note=role_note,
             score_kind="none",
         )
@@ -618,8 +686,109 @@ def assess_source_credibility(
         document_type=document_type,
         peer_review_status=peer_review_status,
         retrieval_state=retrieval_state,
+        retrieval_provenance=retrieval_provenance,
         evidence_role_note=role_note,
         score_kind="uncalibrated_heuristic",
+    )
+
+
+def assess_claim_evidence_role(
+    *,
+    claim_id: str,
+    claim_text: str,
+    source: dict[str, Any],
+    excerpt: str = "",
+) -> ClaimEvidenceRole:
+    """Evaluate a source's evidence role specifically in relation to one claim."""
+    source_id = str(source.get("source_id") or source.get("url") or "unknown")
+    cred = assess_source_credibility(source, research_question=claim_text)
+    doc_type = cred.document_type
+    limitations: list[str] = []
+    if cred.snippet_only:
+        limitations.append("Snippet-only source; full document was not verified.")
+    if cred.retrieval_state == "partial_extraction":
+        limitations.append("Only partial/truncated extraction available.")
+    if cred.peer_review_status == "unknown":
+        limitations.append("Peer-review status is unknown.")
+
+    role: EvidenceRoleLabel = "unknown"
+    status: RoleVerificationStatus = "inferred_heuristic"
+    explanation = "Evidence role depends on claim context and cannot be verified automatically."
+
+    if doc_type == "technical_documentation":
+        if _PERF_BENCHMARK_RE.search(claim_text):
+            role = "not_primary_for_claim"
+            explanation = "Official API documentation is not primary evidence for independent performance benchmarks."
+            limitations.append("Obtain independent reproducible benchmarks to support performance claims.")
+        elif _API_SPEC_CLAIM_RE.search(claim_text):
+            role = "primary"
+            explanation = "Official documentation is primary evidence for documented API behavior and defaults."
+        else:
+            role = "unknown"
+            explanation = "Documentation may be primary only for statements about the documented specification."
+    elif doc_type == "dataset":
+        if _CAUSAL_CLAIM_RE.search(claim_text):
+            role = "unknown"
+            explanation = "A dataset is primary for published measurements, not automatically for causal claims."
+            limitations.append("Causal claims require experimental or quasi-experimental evidence beyond raw data.")
+        elif _MEASUREMENT_CLAIM_RE.search(claim_text):
+            role = "primary"
+            explanation = "Dataset is primary evidence for the measurements it publishes."
+    elif doc_type in {"systematic_review", "meta_analysis"}:
+        if _ORIGINAL_EXPERIMENT_CLAIM_RE.search(claim_text):
+            role = "not_primary_for_claim"
+            explanation = "Systematic review is not the original source for an individual underlying experiment."
+            limitations.append("Trace back to the cited primary experiment when quoting trial-level observations.")
+        elif _CONSENSUS_CLAIM_RE.search(claim_text):
+            role = "secondary"
+            explanation = "Systematic review/meta-analysis is secondary synthesis suitable for consensus claims."
+        else:
+            role = "secondary"
+            explanation = "Systematic review synthesizes existing studies (secondary evidence)."
+    elif doc_type == "journalism":
+        if _REPORTING_CLAIM_RE.search(claim_text):
+            role = "primary"
+            explanation = "News report can be primary evidence for what the outlet reported or quoted."
+        else:
+            role = "secondary"
+            explanation = "News report is secondary for underlying scientific experiments or original findings."
+            limitations.append("Trace scientific claims back to the original study when accessible.")
+    elif doc_type == "repository":
+        if _PERF_BENCHMARK_RE.search(claim_text):
+            role = "not_primary_for_claim"
+            explanation = "Repository code is not primary evidence for independent production performance claims."
+        elif _CODE_IMPL_CLAIM_RE.search(claim_text):
+            role = "primary"
+            explanation = "Repository is primary evidence for the implementation code it contains (verify ownership)."
+            limitations.append("Verify repository ownership/authenticity to rule out mirrors or forks.")
+    elif doc_type == "specification_or_standard":
+        role = "primary" if not _PERF_BENCHMARK_RE.search(claim_text) else "not_primary_for_claim"
+        explanation = (
+            "Specification is primary for the rules it defines."
+            if role == "primary"
+            else "Specification is not primary evidence for independent performance benchmarks."
+        )
+    elif doc_type == "opinion":
+        role = "secondary"
+        explanation = "Opinion/commentary represents a viewpoint, not primary factual evidence."
+    else:
+        status = "unknown"
+
+    return ClaimEvidenceRole(
+        claim_id=claim_id,
+        source_id=source_id,
+        evidence_role=role,
+        role_explanation=explanation,
+        role_verification_status=status,
+        excerpt=excerpt[:400],
+        provenance={
+            "url": str(source.get("final_url") or source.get("url") or ""),
+            "hosting_platform": cred.hosting_platform,
+            "document_type": cred.document_type,
+            "peer_review_status": cred.peer_review_status,
+            "retrieval_state": cred.retrieval_state,
+        },
+        limitations=limitations,
     )
 
 
