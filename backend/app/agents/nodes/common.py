@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -108,6 +109,16 @@ class ResearchGraphDeps:
     semantic_reasoning_enabled: bool = False
     semantic_reasoning_timeout_seconds: int = 30
     semantic_reasoning_max_pairs: int = 12
+    # Optional monotonic wall-clock deadline for graceful completion before hard timeout
+    deadline_monotonic: float | None = None
+
+
+def remaining_budget_seconds(deps: ResearchGraphDeps) -> float | None:
+    """Return remaining seconds before the task wall-clock deadline, or None if unbounded."""
+    deadline = getattr(deps, "deadline_monotonic", None)
+    if not isinstance(deadline, (int, float)):
+        return None
+    return float(deadline) - time.monotonic()
 
 
 def utc_iso() -> str:

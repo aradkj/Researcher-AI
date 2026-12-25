@@ -9,6 +9,7 @@ StopReason = Literal[
     "insufficient_evidence",
     "max_iterations_reached",
     "max_searches_reached",
+    "time_budget_reached",
     "no_new_queries",
     "provider_unconfigured",
     "search_failed",

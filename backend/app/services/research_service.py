@@ -1246,6 +1246,7 @@ async def _execute_research_task(
                     semantic_reasoning_enabled=settings.semantic_reasoning_enabled,
                     semantic_reasoning_timeout_seconds=settings.semantic_reasoning_timeout_seconds,
                     semantic_reasoning_max_pairs=settings.semantic_reasoning_max_pairs,
+                    deadline_monotonic=time.monotonic() + float(claimed["task_timeout"]),
                 )
                 checkpointer = SQLAlchemyCheckpointSaver(db_session)
                 graph_params = inspect.signature(build_research_graph).parameters

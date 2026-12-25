@@ -15,6 +15,7 @@ from app.agents.nodes.common import (
     call_llm_json,
     normalize_whitespace,
     notify,
+    remaining_budget_seconds,
     should_abort,
     stable_id,
     utc_iso,
@@ -40,6 +41,7 @@ from app.core.security import canonicalize_url
 
 _MAX_EXCERPT_RETRIES_PER_SOURCE = 3
 _MAX_EXTRACTED_SOURCES = 10
+_MIN_EXTRACTION_SOURCE_BUDGET_S = 75.0
 
 
 def _source_content_hash(source: CollectedSource) -> str:
@@ -177,9 +179,26 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
         added_findings_total = 0
 
         # Process each usable source INDEPENDENTLY so unrelated texts are never merged before provenance
+        budget_stopped_early = False
         for source in selected_usable:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+            rem_s = remaining_budget_seconds(deps)
+            if rem_s is not None and rem_s < _MIN_EXTRACTION_SOURCE_BUDGET_S:
+                budget_stopped_early = True
+                warn_ev = await notify(
+                    deps,
+                    "evidence_extraction",
+                    "warning",
+                    (
+                        f"Stopped evidence extraction early ({max(0, int(rem_s))}s left) to "
+                        "reserve time for verification, synthesis, and report persistence."
+                    ),
+                    64,
+                    {"time_budget_stop": True, "remaining_seconds": round(max(0.0, rem_s), 1)},
+                )
+                events_out.append(warn_ev)
+                break
 
             src_url = str(source.get("final_url") or source.get("url") or "").strip()
             canon_url = str(source.get("canonical_url") or src_url)
@@ -456,6 +475,7 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                 "exact_quotes_count": verified_quotes_count,
                 "approximate_quotes_count": approximate_quotes_count,
                 "rejected_quotes_count": rejected_quotes_count,
+                "time_budget_stopped_early": budget_stopped_early,
             },
         )
         events_out.append(ev)

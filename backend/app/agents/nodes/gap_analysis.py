@@ -9,10 +9,13 @@ from app.agents.nodes.common import (
     ResearchGraphDeps,
     count_supported_or_partial_findings,
     notify,
+    remaining_budget_seconds,
     resolve_stop_reason_and_outcome,
     should_abort,
 )
 from app.agents.state import ResearchGraphState
+
+_MIN_FOLLOW_UP_ITERATION_BUDGET_S = 80.0
 
 
 def make_gap_analysis_node(deps: ResearchGraphDeps):
@@ -50,12 +53,30 @@ def make_gap_analysis_node(deps: ResearchGraphDeps):
             and provider_configured
             and bool(new_queries)
         )
+        remaining_s = remaining_budget_seconds(deps)
+        budget_exhausted = (
+            can_loop
+            and remaining_s is not None
+            and remaining_s < _MIN_FOLLOW_UP_ITERATION_BUDGET_S
+        )
+        if budget_exhausted:
+            can_loop = False
+
         existing_stop = str(state.get("stop_reason") or "").strip()
         stop_reason = ""
         research_outcome = ""
         completion_summary = ""
         if not can_loop:
-            if existing_stop:
+            if budget_exhausted:
+                stop_reason = "time_budget_reached"
+                sup_count = count_supported_or_partial_findings(state)
+                research_outcome = "partial" if sup_count > 0 else "insufficient"
+                rem_int = max(0, int(remaining_s or 0))
+                completion_summary = (
+                    f"Stopped before follow-up iteration because only {rem_int}s remained in "
+                    "the task time budget; preserving verified evidence collected so far."
+                )
+            elif existing_stop:
                 # Never overwrite an already established terminal stop_reason
                 stop_reason = existing_stop
                 research_outcome = str(state.get("research_outcome") or "")
