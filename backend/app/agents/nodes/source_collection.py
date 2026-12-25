@@ -15,6 +15,7 @@ from app.agents.nodes.common import (
     stable_id,
     utc_iso,
 )
+from app.agents.source_credibility import assess_source_credibility
 from app.agents.state import CollectedSource, ResearchGraphState
 from app.agents.tools.web_extractor import (
     SourceMetadata,
@@ -241,6 +242,21 @@ def make_source_collection_node(
             )
             seen_canonical.add(meta.canonical_url)
             final_for_domain = meta.final_url or url
+            credibility_obj = assess_source_credibility(
+                {
+                    "url": url,
+                    "final_url": meta.final_url,
+                    "canonical_url": meta.canonical_url,
+                    "domain": extract_domain(final_for_domain),
+                    "title": title,
+                    "snippet": snippet,
+                    "extracted_content": extracted,
+                    "published_date": meta.published_date,
+                    "author": meta.author,
+                    "status": status,
+                },
+                research_question=str(state.get("normalized_question") or ""),
+            )
             existing_sources.append(
                 CollectedSource(
                     source_id=stable_id("src", meta.canonical_url or canon_url),
@@ -268,6 +284,7 @@ def make_source_collection_node(
                     author=meta.author,
                     quality_score=score_obj.total,
                     quality_breakdown=score_obj.to_dict(),
+                    credibility=credibility_obj.model_dump(),  # type: ignore[typeddict-unknown-key]
                     status=status,
                     extraction_status="pending" if (extracted or snippet) else "empty",
                     chunks_count=0,

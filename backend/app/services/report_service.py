@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 import markdown as md
 
+from app.agents.source_credibility import summarize_source_credibility
 from app.core.logging import get_logger
 from app.core.security import resolve_safe_path, sanitize_filename
 
@@ -198,6 +199,9 @@ def build_structured_report(
         "synthesis_notes": synthesis_notes,
         "synthesis_validation": dict(synthesis_validation or {}),
         "source_independence_summary": dict(source_independence_summary or {}),
+        "source_credibility_summary": summarize_source_credibility(
+            sources, research_question=original_question or question
+        ),
         "freshness_summary": dict(freshness_summary or {}),
         "research_intent": dict(research_intent or {}),
         "semantic_reasoning_summary": dict(semantic_reasoning_summary or {}),
