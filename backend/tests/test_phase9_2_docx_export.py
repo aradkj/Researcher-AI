@@ -96,6 +96,18 @@ def _sample_english_report_dict() -> dict[str, Any]:
                     "domain": "invalid",
                     "status": "blocked",
                 },
+                {
+                    "title": "Unsafe Data Source",
+                    "url": "data:text/html,<script>alert(1)</script>",
+                    "domain": "invalid",
+                    "status": "blocked",
+                },
+                {
+                    "title": "Unsafe File Source",
+                    "url": "file:///etc/passwd",
+                    "domain": "invalid",
+                    "status": "blocked",
+                },
             ],
             "contradictions": ["Single-writer limit contradicts 'zero lock contention' claim."],
             "gaps": ["Missing mobile flash-storage benchmarks."],
@@ -142,9 +154,11 @@ def test_docx_valid_zip_structure_and_deterministic_content() -> None:
         doc_xml = zf.read("word/document.xml").decode("utf-8")
         rels_xml = zf.read("word/_rels/document.xml.rels").decode("utf-8")
 
-    # Clickable safe hyperlink present; unsafe javascript: link NOT registered as relationship!
+    # Clickable safe hyperlink present; unsafe javascript:/data:/file: links NOT registered as relationships!
     assert "https://sqlite.org/wal.html" in rels_xml
-    assert "javascript:alert(1)" not in rels_xml
+    assert "javascript:" not in rels_xml.lower()
+    assert "data:" not in rels_xml.lower()
+    assert "file:" not in rels_xml.lower()
     # TOC field and PAGE/NUMPAGES present
     assert "TOC" in doc_xml
     # Same document text across repeated calls

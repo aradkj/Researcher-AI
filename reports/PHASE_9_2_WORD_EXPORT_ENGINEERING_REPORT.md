@@ -50,7 +50,7 @@ Word export is generated purely in memory (`io.BytesIO`) from canonical structur
 - **Hyperlink validation:** Strictly allows `http://` and `https://` URLs; rejects `javascript:` / non-HTTP schemes (verified in tests).
 - **Header-injection & traversal protection:** `build_safe_docx_filename()` strips CR/LF, quotes, slashes, and falls back to ASCII-safe `research-report-<id>.docx` for non-ASCII titles.
 - **Response headers:** Exact MIME type `application/vnd.openxmlformats-officedocument.wordprocessingml.document`, `Content-Disposition: attachment; filename="..."`, and `X-Content-Type-Options: nosniff`.
-- **Database immutability:** Verified that stored `markdown_content` and `report_json` remain identical after export.
+- **Database immutability & audit logging:** Export never mutates persisted research report content, findings, sources, or `report_json`. An audit record is intentionally appended to `audit_records` via `record_audit(action="report.export")` (verified in Phase 9.2.1).
 
 ---
 
