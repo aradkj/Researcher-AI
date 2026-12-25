@@ -53,18 +53,34 @@ def test_peer_review_never_inferred_from_arbitrary_body_text() -> None:
     assert c5.peer_review_status == "unknown"
     assert c5.document_type == "search_index"
 
-    # 6. Verified publication metadata -> peer_reviewed
+    # 6. Trusted verified publication metadata -> peer_reviewed
     c6 = assess_source_credibility(
         {
             "url": "https://nature.com/articles/verified-1",
             "title": "Verified Paper",
             "extracted_content": "Experimental results reported with full methodology.",
             "status": "fetched",
-            "verified_publication_metadata": {"peer_review_status": "peer_reviewed"},
+            "content_complete": True,
+            "verified_publication_metadata": {
+                "peer_review_status": "peer_reviewed",
+                "verification_source": "crossref",
+            },
         }
     )
     assert c6.peer_review_status == "peer_reviewed"
     assert c6.document_type == "journal_article"
+
+    # 6b. Untrusted caller-supplied peer_review_status WITHOUT verified source -> MUST stay unknown
+    c6b = assess_source_credibility(
+        {
+            "url": "https://nature.com/articles/untrusted-1",
+            "title": "Spoofed Metadata Paper",
+            "extracted_content": "Some text.",
+            "status": "fetched",
+            "peer_review_status": "peer_reviewed",
+        }
+    )
+    assert c6b.peer_review_status == "unknown"
 
 
 def test_claim_scoped_evidence_roles_10_cases() -> None:
@@ -151,6 +167,82 @@ def test_retrieval_provenance_9_cases() -> None:
     p25 = assess_source_credibility({"url": "https://example.org/slow", "status": "timeout", "extracted_content": "Partial chunk before timeout."})
     assert p25.retrieval_state == "partial_extraction"
     assert p25.retrieval_provenance.http_outcome == "timeout"
+
+    # 26. Long text WITHOUT explicit completeness metadata -> MUST NOT be full_content_retrieved!
+    p26 = assess_source_credibility({"url": "https://example.org/long-no-flag", "status": "fetched", "extracted_content": "word " * 200})
+    assert p26.retrieval_state == "partial_extraction"
+    assert p26.full_content_retrieved is False
+    assert p26.retrieval_provenance.extraction_outcome == "unknown"
+    assert p26.retrieval_provenance.extracted_char_count == len(("word " * 200).strip())
+
+    # 27. HTTP success + explicit parse failure -> failed (never full_content_retrieved!)
+    p27 = assess_source_credibility({"url": "https://example.org/bad-parse", "status": "fetched", "parse_status": "failed", "extracted_content": ""})
+    assert p27.retrieval_state == "failed"
+    assert p27.retrieval_provenance.parse_outcome == "failed"
+
+
+def test_build_structured_report_integrates_claim_evidence_roles() -> None:
+    from app.services.report_service import build_structured_report
+
+    sources = [
+        {
+            "source_id": "src-doc-1",
+            "url": "https://docs.python.org/3/library/asyncio-task.html",
+            "title": "Python asyncio Docs",
+            "status": "fetched",
+            "content_complete": True,
+            "extracted_content": "asyncio.TaskGroup provides a structured concurrency context manager.",
+        }
+    ]
+    findings = [
+        {
+            "finding_id": "fnd-1",
+            "claim": "The TaskGroup API supports structured concurrency context manager semantics.",
+            "source_id": "src-doc-1",
+            "source_url": "https://docs.python.org/3/library/asyncio-task.html",
+            "evidence_excerpt": "asyncio.TaskGroup provides a structured concurrency context manager.",
+            "verification_status": "supported",
+        },
+        {
+            "finding_id": "fnd-2",
+            "claim": "TaskGroup outperforms Trio in production performance benchmarks.",
+            "source_id": "src-doc-1",
+            "source_url": "https://docs.python.org/3/library/asyncio-task.html",
+            "evidence_excerpt": "",
+            "verification_status": "unsupported",
+        },
+    ]
+    _, _, report_json = build_structured_report(
+        task_id="task-9321",
+        title="Claim Role Integration Test",
+        question="How does TaskGroup work?",
+        objective="Verify role integration",
+        methodology="Docs",
+        subquestions=[],
+        executive_summary="Summary",
+        synthesis_notes="Notes",
+        findings=findings,
+        sources=sources,
+        contradictions=[],
+        gaps=[],
+        limitations=[],
+        confidence_level="medium",
+        confidence_score=0.6,
+        model_name="qwen2.5:7b-instruct",
+        search_provider="duckduckgo",
+        iterations=1,
+    )
+    roles = report_json["claim_evidence_roles"]
+    assert len(roles) == 2
+    assert roles[0]["claim_id"] == "fnd-1"
+    assert roles[0]["source_id"] == "src-doc-1"
+    assert roles[0]["evidence_role"] == "primary"
+    assert roles[1]["claim_id"] == "fnd-2"
+    assert roles[1]["source_id"] == "src-doc-1"
+    assert roles[1]["evidence_role"] == "not_primary_for_claim"
+    # Claim verification status MUST NOT be overwritten by role classification
+    assert report_json["findings"][0]["verification_status"] == "supported"
+    assert report_json["findings"][1]["verification_status"] == "unsupported"
 
 
 def test_legacy_assessment_dict_still_validates() -> None:

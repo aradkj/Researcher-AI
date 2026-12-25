@@ -100,6 +100,7 @@ def test_domain_suffix_alone_never_grants_high_credibility() -> None:
                 "irrigation improvements, fertilizer timing, and soil moisture conditions during the planting season."
             ),
             "status": "fetched",
+            "content_complete": True,
         },
         research_question="How does Python asyncio TaskGroup cancel tasks?",
     )
@@ -163,6 +164,7 @@ def test_summary_and_report_integration_preserve_backward_compatibility() -> Non
             "title": "SQLite WAL",
             "extracted_content": "SQLite WAL mode lets readers and one writer run concurrently with references at https://sqlite.org/docs.html and methodology notes.",
             "status": "fetched",
+            "content_complete": True,
         },
         {
             "url": "https://reddit.com/r/sqlite/post",

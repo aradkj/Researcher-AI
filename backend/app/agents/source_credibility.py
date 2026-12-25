@@ -222,10 +222,25 @@ def _host_matches(host: str, patterns: tuple[str, ...]) -> bool:
     return any(h == p or h.endswith("." + p) for p in patterns)
 
 
+_TRUSTED_METADATA_SOURCES: frozenset[str] = frozenset(
+    {
+        "crossref",
+        "pubmed",
+        "doaj",
+        "publisher_api",
+        "orcid",
+        "openalex",
+        "curated_benchmark",
+        "manual_verification",
+    }
+)
+
+
 def _classify_retrieval_state(source: dict[str, Any]) -> tuple[RetrievalState, bool, bool, bool, RetrievalProvenance]:
     """Explicitly classify retrieval state using provenance metadata, never length alone."""
     raw_status = str(source.get("status") or "").strip().lower()
     extraction_status = str(source.get("extraction_status") or "").strip().lower()
+    parse_status = str(source.get("parse_status") or "").strip().lower()
     extracted = str(source.get("extracted_content") or "").strip()
     snippet = str(source.get("snippet") or "").strip()
     truncated = bool(source.get("truncated", False))
@@ -251,30 +266,66 @@ def _classify_retrieval_state(source: dict[str, Any]) -> tuple[RetrievalState, b
         return "paywalled", False, False, False, _prov("paywalled", "not_attempted", "not_attempted", "paywalled")
     if raw_status in {"unreachable", "timeout", "dns_error"}:
         if extracted:
-            return "partial_extraction", True, False, False, _prov("timeout" if raw_status == "timeout" else "unreachable", "partial", "partial", "partial_extraction")
+            return (
+                "partial_extraction",
+                True,
+                False,
+                False,
+                _prov(
+                    "timeout" if raw_status == "timeout" else "unreachable",
+                    parse_status or "unknown",
+                    "partial",
+                    "partial_extraction",
+                ),
+            )
         return "unreachable", False, False, False, _prov(raw_status, "not_attempted", "not_attempted", "unreachable")
     if raw_status in {"failed", "error", "fetch_failed"}:
         return "failed", False, False, False, _prov("failed", "not_attempted", "failed", "failed")
 
     if raw_status in {"fetched", "retrieved", "ok", "success"}:
         http_out = "redirected" if redirect_chain else "ok"
+        if parse_status == "failed":
+            if snippet and not extracted:
+                return "snippet_only", True, False, True, _prov(http_out, "failed", "not_attempted", "snippet_only")
+            return "failed", False, False, False, _prov(http_out, "failed", "failed", "failed")
         if truncated or extraction_status in {"truncated", "partial"}:
-            return "partial_extraction", True, False, False, _prov(http_out, "parsed", "truncated" if truncated else "partial", "partial_extraction")
+            return (
+                "partial_extraction",
+                True,
+                False,
+                False,
+                _prov(
+                    http_out,
+                    parse_status or "unknown",
+                    "truncated" if truncated else "partial",
+                    "partial_extraction",
+                ),
+            )
         if extraction_status == "failed":
             if snippet and not extracted:
-                return "snippet_only", True, False, True, _prov(http_out, "failed", "failed", "snippet_only")
-            return "failed", False, False, False, _prov(http_out, "failed", "failed", "failed")
+                return "snippet_only", True, False, True, _prov(http_out, parse_status or "unknown", "failed", "snippet_only")
+            return "failed", False, False, False, _prov(http_out, parse_status or "unknown", "failed", "failed")
         if not extracted:
             if snippet:
-                return "snippet_only", True, False, True, _prov(http_out, "empty", "empty", "snippet_only")
-            return "empty_content", True, False, False, _prov(http_out, "empty", "empty", "empty_content")
-        # Completeness MUST come from explicit provenance (never text length alone!).
+                return "snippet_only", True, False, True, _prov(http_out, parse_status or "empty", "empty", "snippet_only")
+            return "empty_content", True, False, False, _prov(http_out, parse_status or "empty", "empty", "empty_content")
+        # STRICT COMPLETENESS: text length alone NEVER establishes full retrieval!
         if content_complete_flag is True or extraction_status in {"complete", "completed"}:
-            return "full_content_retrieved", True, True, False, _prov(http_out, "parsed", "complete", "full_content_retrieved")
-        if len(extracted) >= 120:
-            # Backward-compatible note: text exists, but no explicit completeness flag.
-            return "full_content_retrieved", True, True, False, _prov(http_out, "parsed", "unknown", "full_content_retrieved")
-        return "partial_extraction", True, False, False, _prov(http_out, "parsed", "partial", "partial_extraction")
+            return (
+                "full_content_retrieved",
+                True,
+                True,
+                False,
+                _prov(http_out, parse_status or "parsed", "complete", "full_content_retrieved"),
+            )
+        # Non-empty text without explicit completeness provenance fails closed to partial_extraction.
+        return (
+            "partial_extraction",
+            True,
+            False,
+            False,
+            _prov(http_out, parse_status or "unknown", "unknown", "partial_extraction"),
+        )
 
     if raw_status in {"search_result", "pending", "discovered"}:
         if snippet:
@@ -296,19 +347,22 @@ def _classify_identity_and_type(
     p = path.lower()
     combined_head = f"{title} {text[:2500]}"
 
-    # Peer-review status comes STRICTLY from verified publication metadata or explicit field,
-    # NEVER from arbitrary mentions of "peer-reviewed" inside page body text or title.
+    # Peer-review trust boundary: ONLY accept peer_reviewed / not_peer_reviewed from
+    # `verified_publication_metadata` carrying a recognized `verification_source`.
+    # Untrusted caller-supplied `source["peer_review_status"]` and body text are ignored.
     verified_pub = source.get("verified_publication_metadata")
-    verified_pr = (
-        str(verified_pub.get("peer_review_status") or "").strip().lower()
+    verified_source = (
+        str(verified_pub.get("verification_source") or verified_pub.get("verified_by") or "").strip().lower()
         if isinstance(verified_pub, dict)
         else ""
     )
-    explicit_pr = str(source.get("peer_review_status") or "").strip().lower()
+    verified_pr = (
+        str(verified_pub.get("peer_review_status") or "").strip().lower()
+        if isinstance(verified_pub, dict) and verified_source in _TRUSTED_METADATA_SOURCES
+        else ""
+    )
     if verified_pr in {"peer_reviewed", "not_peer_reviewed"}:
         peer_review: PeerReviewStatus = verified_pr  # type: ignore[assignment]
-    elif explicit_pr in {"peer_reviewed", "not_peer_reviewed"}:
-        peer_review = explicit_pr  # type: ignore[assignment]
     else:
         peer_review = "unknown"
 
@@ -340,7 +394,7 @@ def _classify_identity_and_type(
 
     # Preprint servers (NOT automatically peer-reviewed)
     if _host_matches(h, _PREPRINT_HOSTS):
-        pr_out: PeerReviewStatus = peer_review if explicit_pr == "peer_reviewed" else "not_peer_reviewed"
+        pr_out: PeerReviewStatus = peer_review if verified_pr == "peer_reviewed" else "not_peer_reviewed"
         return (
             h,
             "unknown",
@@ -570,7 +624,7 @@ def assess_source_credibility(
         if q_tokens:
             overlap = len(q_tokens & s_tokens) / len(q_tokens)
             relevance_score = round(min(1.0, overlap), 3)
-            if relevance_score < 0.15 and full_content:
+            if relevance_score < 0.15 and (full_content or retrieval_state == "partial_extraction"):
                 warnings.append("Low lexical relevance to research question despite retrieved content.")
 
     if not accessible or retrieval_state in {"blocked", "failed", "unreachable", "paywalled", "empty_content", "search_result_only", "unknown"}:

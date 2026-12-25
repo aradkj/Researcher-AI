@@ -15,11 +15,55 @@ from urllib.parse import urlparse
 
 import markdown as md
 
-from app.agents.source_credibility import summarize_source_credibility
+from app.agents.source_credibility import (
+    assess_claim_evidence_role,
+    summarize_source_credibility,
+)
 from app.core.logging import get_logger
 from app.core.security import resolve_safe_path, sanitize_filename
 
 logger = get_logger(__name__)
+
+
+def _build_claim_evidence_roles(
+    findings: list[dict[str, Any]],
+    sources: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Compute claim-scoped evidence roles for each finding paired with its cited source."""
+    by_id: dict[str, dict[str, Any]] = {}
+    by_url: dict[str, dict[str, Any]] = {}
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        sid = str(src.get("source_id") or "").strip()
+        if sid:
+            by_id[sid] = src
+        for key in ("url", "canonical_url", "final_url"):
+            u = str(src.get(key) or "").strip()
+            if u:
+                by_url[u] = src
+
+    roles: list[dict[str, Any]] = []
+    for idx, f in enumerate(findings, start=1):
+        if not isinstance(f, dict):
+            continue
+        claim_text = str(f.get("claim") or f.get("statement") or "").strip()
+        if not claim_text:
+            continue
+        claim_id = str(f.get("finding_id") or f"claim-{idx}")
+        matched_src: dict[str, Any] | None = by_id.get(str(f.get("source_id") or "").strip()) or by_url.get(
+            str(f.get("source_url") or "").strip()
+        )
+        if matched_src is None:
+            continue
+        role = assess_claim_evidence_role(
+            claim_id=claim_id,
+            claim_text=claim_text,
+            source=matched_src,
+            excerpt=str(f.get("evidence_excerpt") or f.get("exact_excerpt") or ""),
+        )
+        roles.append(role.model_dump())
+    return roles
 
 
 def _safe_markdown_url(raw_url: str) -> str:
@@ -202,6 +246,7 @@ def build_structured_report(
         "source_credibility_summary": summarize_source_credibility(
             sources, research_question=original_question or question
         ),
+        "claim_evidence_roles": _build_claim_evidence_roles(findings, sources),
         "freshness_summary": dict(freshness_summary or {}),
         "research_intent": dict(research_intent or {}),
         "semantic_reasoning_summary": dict(semantic_reasoning_summary or {}),
