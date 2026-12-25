@@ -1,0 +1,34 @@
+"""Reusable Phase 9.1 model reliability and research quality evaluation framework."""
+
+from app.evaluation.dataset import (
+    EVALUATION_DATASET,
+    STRUCTURED_OUTPUT_CASES,
+    EvaluationCase,
+    StructuredOutputCase,
+)
+from app.evaluation.schemas import (
+    EvaluationSuiteReport,
+    ModelEvaluationReport,
+    ResearchQualityMetrics,
+    ResearchWorkflowResult,
+    RuntimeReliabilityResult,
+    StructuredOutputCheckResult,
+    StructuredOutputSummary,
+)
+from app.evaluation.scoring import render_markdown_report, score_model_report
+
+__all__ = [
+    "EVALUATION_DATASET",
+    "STRUCTURED_OUTPUT_CASES",
+    "EvaluationCase",
+    "EvaluationSuiteReport",
+    "ModelEvaluationReport",
+    "ResearchQualityMetrics",
+    "ResearchWorkflowResult",
+    "RuntimeReliabilityResult",
+    "StructuredOutputCase",
+    "StructuredOutputCheckResult",
+    "StructuredOutputSummary",
+    "render_markdown_report",
+    "score_model_report",
+]

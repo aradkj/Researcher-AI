@@ -1,0 +1,1272 @@
+{
+  "suite_version": "phase-9.1-v1",
+  "generated_at": "2026-12-25T16:56:50.610968+00:00",
+  "execution_mode": "live",
+  "repo_commit_sha": "3b9b5867891fa6e2b6365fe0130d0df5545768f4",
+  "ollama_version": "0.40.25",
+  "ollama_base_url": "http://127.0.0.1:11434",
+  "default_model": "qwen2.5:7b-instruct",
+  "evaluation_parameters": {
+    "max_iterations": 1,
+    "max_searches": 4,
+    "max_sources": 6,
+    "task_timeout_seconds": 300,
+    "ollama_timeout_seconds": 90,
+    "sequential": true
+  },
+  "dataset_case_ids": [
+    "en-factual-established"
+  ],
+  "limitations": [
+    "Live web search results depend on DuckDuckGo Lite availability and may vary across runs.",
+    "Small controlled sample size (4 structured-output checks + bounded live research tasks per model); treat rankings as directional evidence, not universal benchmarks.",
+    "All models were executed sequentially on a single RTX 3060 12 GB / 16 GB RAM workstation; cold-start model swap latency is included in first_response_latency_ms."
+  ],
+  "models": [
+    {
+      "model_name": "qwen2.5:7b-instruct",
+      "runtime": {
+        "discovered": true,
+        "available": true,
+        "is_default": true,
+        "connection_ok": true,
+        "parameter_size": "7.6B",
+        "quantization": "Q4_K_M",
+        "size_bytes": 4683087332,
+        "health_latency_ms": 70,
+        "first_response_latency_ms": 12054,
+        "total_inference_latency_ms": 20404,
+        "timeout_count": 0,
+        "transport_error_count": 0,
+        "invalid_response_count": 0,
+        "empty_response_count": 0,
+        "errors": []
+      },
+      "structured_output": {
+        "total_checks": 4,
+        "passed_checks": 4,
+        "valid_json_count": 4,
+        "schema_valid_count": 4,
+        "english_passed": 2,
+        "english_total": 2,
+        "persian_passed": 2,
+        "persian_total": 2,
+        "retries_used": 0,
+        "success_rate": 1.0,
+        "checks": [
+          {
+            "case_id": "so-en-analysis",
+            "language": "en",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 12054,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"title\": \"PostgreSQL MVCC Handling of Concurrent Reads and Writes\",   \"normalized_question\": \"How does PostgreSQL MVCC manage concurrent reads and writes?\",   \"objective\": \"To "
+          },
+          {
+            "case_id": "so-fa-analysis",
+            "language": "fa",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 2794,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"title\": \"تفاوت معماری REST و GraphQL در سیستم‌های وب\",   \"normalized_question\": \"تفاوت معماری REST و GraphQL در سیستم‌های وب چیست؟\",   \"objective\": \"توضیح معماری REST و GraphQ"
+          },
+          {
+            "case_id": "so-en-extraction",
+            "language": "en",
+            "schema_name": "ExtractionOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 2875,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"findings\": [     {       \"subquestion\": \"How does SQLite WAL mode handle concurrent readers and a single writer?\",       \"claim\": \"SQLite WAL mode allows concurrent readers wi"
+          },
+          {
+            "case_id": "so-fa-synthesis",
+            "language": "fa",
+            "schema_name": "SynthesisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 2679,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"executive_summary\": \"FastAPI از تایپ‌هینت‌های پایتون و Pydantic برای اعتبارسنجی خودکار ورودی‌ها استفاده می‌کند.\",   \"synthesis_notes\": \"FastAPI با استفاده از تایپ‌هینت‌های پای"
+          }
+        ]
+      },
+      "research_runs": [
+        {
+          "case_id": "en-factual-established",
+          "language": "en",
+          "execution_mode": "live",
+          "task_id": "3fd3dfa6-32a7-486c-9c4c-4d8719969f0e",
+          "report_id": "a2637acf-0e0f-4c0c-b66c-417470fad80e",
+          "status": "completed",
+          "progress": 100,
+          "stop_reason": "max_iterations_reached",
+          "research_outcome": "partial",
+          "deadline_status": "safe_completion",
+          "elapsed_ms": 64550,
+          "error_message": null,
+          "stages_completed": [
+            "intake",
+            "question_analysis",
+            "research_planning",
+            "search",
+            "source_collection",
+            "evidence_extraction",
+            "claim_verification",
+            "evidence_evaluation",
+            "gap_analysis",
+            "synthesis",
+            "report_generation",
+            "completion",
+            "completed"
+          ],
+          "stages_degraded": [],
+          "stage_timings": [
+            {
+              "stage": "intake",
+              "delta_ms": 0.0,
+              "severity": "info",
+              "message": "Started research task: Eval 9.1 [qwen2.5:7b-instruct] en-factual-established"
+            },
+            {
+              "stage": "intake",
+              "delta_ms": 224.1,
+              "severity": "info",
+              "message": "Validated and normalized research question."
+            },
+            {
+              "stage": "question_analysis",
+              "delta_ms": 2873.1,
+              "severity": "info",
+              "message": "Decomposed question into 4 subquestions."
+            },
+            {
+              "stage": "research_planning",
+              "delta_ms": 1475.2,
+              "severity": "info",
+              "message": "Prepared research plan with 2 initial queries."
+            },
+            {
+              "stage": "search",
+              "delta_ms": 1973.0,
+              "severity": "info",
+              "message": "Iteration 1: executed 2 searches via duckduckgo, found 11 candidate results."
+            },
+            {
+              "stage": "source_collection",
+              "delta_ms": 17410.9,
+              "severity": "info",
+              "message": "Collected and validated 6 new sources (6 total)."
+            },
+            {
+              "stage": "evidence_extraction",
+              "delta_ms": 30772.9,
+              "severity": "info",
+              "message": "Extracted 9 per-source finding(s) across 6 source(s) (9 unique, 0 duplicate(s) merged, 0 conflict(s) preserved)."
+            },
+            {
+              "stage": "claim_verification",
+              "delta_ms": 37.7,
+              "severity": "info",
+              "message": "Verified 9 claim(s): supported=9, partial=0, unsupported=0, contradicted=0, unverifiable=0 | semantic=disabled (disabled) (assessed=0/11, llm=0, cache=0, fallback=0, budget_skipped=0)."
+            },
+            {
+              "stage": "evidence_evaluation",
+              "delta_ms": 2580.6,
+              "severity": "info",
+              "message": "Calibrated evidence: HIGH (0.82): support=9/9 full, 0 partial, 0 unsupported, 0 contradicted across 5 registrable domain(s) (5 hostname(s), 6 unique URL(s); domain-level proxy, not verified publisher independence)., contradictions=0, gaps=1."
+            },
+            {
+              "stage": "gap_analysis",
+              "delta_ms": 14.7,
+              "severity": "warning",
+              "message": "Proceeding to synthesis (stop_reason=max_iterations_reached)."
+            },
+            {
+              "stage": "synthesis",
+              "delta_ms": 5982.4,
+              "severity": "warning",
+              "message": "Synthesized cross-source research findings."
+            },
+            {
+              "stage": "report_generation",
+              "delta_ms": 32.8,
+              "severity": "info",
+              "message": "Generated structured Markdown, HTML, and JSON reports."
+            },
+            {
+              "stage": "completion",
+              "delta_ms": 10.6,
+              "severity": "warning",
+              "message": "Research stopped because the maximum iteration limit was reached."
+            },
+            {
+              "stage": "completed",
+              "delta_ms": 180.4,
+              "severity": "info",
+              "message": "Task completed in 63536ms."
+            }
+          ],
+          "metrics": {
+            "sources_collected": 6,
+            "sources_usable": 6,
+            "findings_total": 9,
+            "supported_count": 9,
+            "partial_count": 0,
+            "contradicted_count": 0,
+            "unsupported_count": 0,
+            "unverifiable_count": 0,
+            "citations_valid_count": 9,
+            "citations_checked_count": 9,
+            "citation_validity_rate": 1.0,
+            "evidence_support_rate": 1.0,
+            "confidence_level": "high",
+            "confidence_score": 0.82,
+            "report_complete": true,
+            "honest_insufficient_behavior": null
+          }
+        }
+      ],
+      "scores": {
+        "availability": "PASS",
+        "structured_output_rate": 1.0,
+        "english_assessment": "2/2 structured; 1/1 research completed",
+        "persian_assessment": "2/2 structured",
+        "research_completion_rate": 1.0,
+        "evidence_quality_summary": "sup=9, part=0, con=0, unsup=0, unver=0 (total=9)",
+        "citation_validity_rate": 1.0,
+        "mean_structured_latency_ms": 5100,
+        "research_elapsed_ms": 64550,
+        "deadline_safety": "safe_completion",
+        "reliability_failure_rate": 0.0,
+        "composite_index": 1.0,
+        "confidence_qualification": "low-to-moderate (single bounded research task + 4 structured checks)",
+        "formula_note": "weighted_index = 0.25*structured_output + 0.25*research_completion + 0.20*evidence_support_rate + 0.15*citation_validity + 0.15*deadline_safety"
+      },
+      "strengths": [],
+      "weaknesses": [],
+      "recommended_use_cases": []
+    },
+    {
+      "model_name": "qwen3.5:9b",
+      "runtime": {
+        "discovered": true,
+        "available": true,
+        "is_default": false,
+        "connection_ok": true,
+        "parameter_size": "9.0B",
+        "quantization": "Q4_K_M",
+        "size_bytes": 6550825550,
+        "health_latency_ms": 70,
+        "first_response_latency_ms": 16065,
+        "total_inference_latency_ms": 27688,
+        "timeout_count": 0,
+        "transport_error_count": 0,
+        "invalid_response_count": 0,
+        "empty_response_count": 0,
+        "errors": []
+      },
+      "structured_output": {
+        "total_checks": 4,
+        "passed_checks": 4,
+        "valid_json_count": 4,
+        "schema_valid_count": 4,
+        "english_passed": 2,
+        "english_total": 2,
+        "persian_passed": 2,
+        "persian_total": 2,
+        "retries_used": 0,
+        "success_rate": 1.0,
+        "checks": [
+          {
+            "case_id": "so-en-analysis",
+            "language": "en",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 16065,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"title\": \"PostgreSQL MVCC Concurrency Control\",   \"normalized_question\": \"How does the Multi-Version Concurrency Control (MVCC) mechanism in PostgreSQL manage and resolve confl"
+          },
+          {
+            "case_id": "so-fa-analysis",
+            "language": "fa",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 4294,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"title\": \"مقایسه معماری REST و GraphQL\",   \"normalized_question\": \"تفاوت معماری REST و GraphQL در سیستم‌های وب چیست؟\",   \"objective\": \"بررسی و مقایسه اصول، مزایا، معایب و کاربر"
+          },
+          {
+            "case_id": "so-en-extraction",
+            "language": "en",
+            "schema_name": "ExtractionOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 3638,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"findings\": [     {       \"subquestion\": \"How does SQLite WAL mode handle concurrency?\",       \"claim\": \"SQLite WAL mode allows concurrent readers with a single writer.\",      "
+          },
+          {
+            "case_id": "so-fa-synthesis",
+            "language": "fa",
+            "schema_name": "SynthesisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 3689,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"executive_summary\": \"FastAPI با بهره‌گیری از تایپ‌هینت‌های پایتون و کتابخانه Pydantic، فرآیند اعتبارسنجی خودکار داده‌های ورودی را به صورت هوشمند و ایمن مدیریت می‌کند.\",   \"syn"
+          }
+        ]
+      },
+      "research_runs": [
+        {
+          "case_id": "en-factual-established",
+          "language": "en",
+          "execution_mode": "live",
+          "task_id": "cdaa9e32-f355-41bc-b32c-2d52e630fbbb",
+          "report_id": "8a2aba29-6332-477e-9dfb-f74fb2a68725",
+          "status": "completed",
+          "progress": 100,
+          "stop_reason": "max_iterations_reached",
+          "research_outcome": "partial",
+          "deadline_status": "safe_completion",
+          "elapsed_ms": 108672,
+          "error_message": null,
+          "stages_completed": [
+            "intake",
+            "question_analysis",
+            "research_planning",
+            "search",
+            "source_collection",
+            "evidence_extraction",
+            "claim_verification",
+            "evidence_evaluation",
+            "gap_analysis",
+            "synthesis",
+            "report_generation",
+            "completion",
+            "completed"
+          ],
+          "stages_degraded": [],
+          "stage_timings": [
+            {
+              "stage": "intake",
+              "delta_ms": 0.0,
+              "severity": "info",
+              "message": "Started research task: Eval 9.1 [qwen3.5:9b] en-factual-established"
+            },
+            {
+              "stage": "intake",
+              "delta_ms": 117.0,
+              "severity": "info",
+              "message": "Validated and normalized research question."
+            },
+            {
+              "stage": "question_analysis",
+              "delta_ms": 4456.5,
+              "severity": "info",
+              "message": "Decomposed question into 3 subquestions."
+            },
+            {
+              "stage": "research_planning",
+              "delta_ms": 2808.8,
+              "severity": "info",
+              "message": "Prepared research plan with 2 initial queries."
+            },
+            {
+              "stage": "search",
+              "delta_ms": 2259.7,
+              "severity": "info",
+              "message": "Iteration 1: executed 2 searches via duckduckgo, found 12 candidate results."
+            },
+            {
+              "stage": "source_collection",
+              "delta_ms": 6948.2,
+              "severity": "info",
+              "message": "Collected and validated 6 new sources (6 total)."
+            },
+            {
+              "stage": "evidence_extraction",
+              "delta_ms": 68535.4,
+              "severity": "info",
+              "message": "Extracted 18 per-source finding(s) across 6 source(s) (18 unique, 0 duplicate(s) merged, 0 conflict(s) preserved)."
+            },
+            {
+              "stage": "claim_verification",
+              "delta_ms": 63.1,
+              "severity": "info",
+              "message": "Verified 18 claim(s): supported=12, partial=2, unsupported=0, contradicted=2, unverifiable=2 | semantic=disabled (disabled) (assessed=0/23, llm=0, cache=0, fallback=0, budget_skipped=0)."
+            },
+            {
+              "stage": "evidence_evaluation",
+              "delta_ms": 10344.6,
+              "severity": "info",
+              "message": "Calibrated evidence: INSUFFICIENT (0.00): support=12/18 full, 2 partial, 0 unsupported, 2 contradicted across 4 registrable domain(s) (4 hostname(s), 5 unique URL(s); domain-level proxy, not verified publisher independence)., contradictions=4, gaps=3."
+            },
+            {
+              "stage": "gap_analysis",
+              "delta_ms": 18.0,
+              "severity": "warning",
+              "message": "Proceeding to synthesis (stop_reason=max_iterations_reached)."
+            },
+            {
+              "stage": "synthesis",
+              "delta_ms": 11644.4,
+              "severity": "warning",
+              "message": "Synthesized cross-source research findings."
+            },
+            {
+              "stage": "report_generation",
+              "delta_ms": 26.9,
+              "severity": "info",
+              "message": "Generated structured Markdown, HTML, and JSON reports."
+            },
+            {
+              "stage": "completion",
+              "delta_ms": 34.1,
+              "severity": "warning",
+              "message": "Research stopped because the maximum iteration limit was reached."
+            },
+            {
+              "stage": "completed",
+              "delta_ms": 124.4,
+              "severity": "info",
+              "message": "Task completed in 107346ms."
+            }
+          ],
+          "metrics": {
+            "sources_collected": 6,
+            "sources_usable": 6,
+            "findings_total": 18,
+            "supported_count": 12,
+            "partial_count": 2,
+            "contradicted_count": 2,
+            "unsupported_count": 0,
+            "unverifiable_count": 2,
+            "citations_valid_count": 18,
+            "citations_checked_count": 18,
+            "citation_validity_rate": 1.0,
+            "evidence_support_rate": 0.778,
+            "confidence_level": "insufficient",
+            "confidence_score": 0.0,
+            "report_complete": true,
+            "honest_insufficient_behavior": null
+          }
+        }
+      ],
+      "scores": {
+        "availability": "PASS",
+        "structured_output_rate": 1.0,
+        "english_assessment": "2/2 structured; 1/1 research completed",
+        "persian_assessment": "2/2 structured",
+        "research_completion_rate": 1.0,
+        "evidence_quality_summary": "sup=12, part=2, con=2, unsup=0, unver=2 (total=18)",
+        "citation_validity_rate": 1.0,
+        "mean_structured_latency_ms": 6922,
+        "research_elapsed_ms": 108672,
+        "deadline_safety": "safe_completion",
+        "reliability_failure_rate": 0.0,
+        "composite_index": 0.956,
+        "confidence_qualification": "low-to-moderate (single bounded research task + 4 structured checks)",
+        "formula_note": "weighted_index = 0.25*structured_output + 0.25*research_completion + 0.20*evidence_support_rate + 0.15*citation_validity + 0.15*deadline_safety"
+      },
+      "strengths": [],
+      "weaknesses": [],
+      "recommended_use_cases": []
+    },
+    {
+      "model_name": "ornith:latest",
+      "runtime": {
+        "discovered": true,
+        "available": true,
+        "is_default": false,
+        "connection_ok": true,
+        "parameter_size": "9.0B",
+        "quantization": "Q4_K_M",
+        "size_bytes": 5910782965,
+        "health_latency_ms": 70,
+        "first_response_latency_ms": 16612,
+        "total_inference_latency_ms": 34255,
+        "timeout_count": 0,
+        "transport_error_count": 0,
+        "invalid_response_count": 0,
+        "empty_response_count": 0,
+        "errors": []
+      },
+      "structured_output": {
+        "total_checks": 4,
+        "passed_checks": 4,
+        "valid_json_count": 4,
+        "schema_valid_count": 4,
+        "english_passed": 2,
+        "english_total": 2,
+        "persian_passed": 2,
+        "persian_total": 2,
+        "retries_used": 0,
+        "success_rate": 1.0,
+        "checks": [
+          {
+            "case_id": "so-en-analysis",
+            "language": "en",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 16612,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"title\": \"PostgreSQL MVCC Concurrency Control: Handling Concurrent Reads and Writes\",   \"normalized_question\": \"How does PostgreSQL's Multi-Version Concurrency Control (MVCC) m"
+          },
+          {
+            "case_id": "so-fa-analysis",
+            "language": "fa",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 7877,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{\"title\": \"مقایسه معماری REST و GraphQL در سیستم‌های وب\", \"normalized_question\": \"تفاوت معماری REST و GraphQL در سیستم‌های وب چیست؟\", \"objective\": \"بررسی و مقایسه معماری REST و Gra"
+          },
+          {
+            "case_id": "so-en-extraction",
+            "language": "en",
+            "schema_name": "ExtractionOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 6302,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"findings\": [     {       \"subquestion\": \"How does SQLite WAL mode enable concurrent access?\",       \"claim\": \"SQLite WAL mode allows concurrent readers with a single writer.\","
+          },
+          {
+            "case_id": "so-fa-synthesis",
+            "language": "fa",
+            "schema_name": "SynthesisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 3463,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"executive_summary\": \"FastAPI با استفاده از تایپ‌هینت‌های پایتون و کتابخانه Pydantic، امکان اعتبارسنجی خودکار ورودی‌ها را فراهم می‌کند.\",   \"synthesis_notes\": \"این ویژگی به توس"
+          }
+        ]
+      },
+      "research_runs": [
+        {
+          "case_id": "en-factual-established",
+          "language": "en",
+          "execution_mode": "live",
+          "task_id": "7795e63a-dbc9-453f-9bcf-330cb59a096b",
+          "report_id": "d8e2f97a-fae1-4b2b-b381-274c443c7b31",
+          "status": "completed",
+          "progress": 100,
+          "stop_reason": "max_iterations_reached",
+          "research_outcome": "partial",
+          "deadline_status": "safe_completion",
+          "elapsed_ms": 160801,
+          "error_message": null,
+          "stages_completed": [
+            "intake",
+            "question_analysis",
+            "research_planning",
+            "search",
+            "source_collection",
+            "evidence_extraction",
+            "claim_verification",
+            "evidence_evaluation",
+            "gap_analysis",
+            "synthesis",
+            "report_generation",
+            "completion",
+            "completed"
+          ],
+          "stages_degraded": [],
+          "stage_timings": [
+            {
+              "stage": "intake",
+              "delta_ms": 0.0,
+              "severity": "info",
+              "message": "Started research task: Eval 9.1 [ornith:latest] en-factual-established"
+            },
+            {
+              "stage": "intake",
+              "delta_ms": 101.9,
+              "severity": "info",
+              "message": "Validated and normalized research question."
+            },
+            {
+              "stage": "question_analysis",
+              "delta_ms": 4742.1,
+              "severity": "info",
+              "message": "Decomposed question into 5 subquestions."
+            },
+            {
+              "stage": "research_planning",
+              "delta_ms": 2399.8,
+              "severity": "info",
+              "message": "Prepared research plan with 2 initial queries."
+            },
+            {
+              "stage": "search",
+              "delta_ms": 2216.2,
+              "severity": "info",
+              "message": "Iteration 1: executed 2 searches via duckduckgo, found 10 candidate results."
+            },
+            {
+              "stage": "source_collection",
+              "delta_ms": 5880.2,
+              "severity": "info",
+              "message": "Collected and validated 6 new sources (6 total)."
+            },
+            {
+              "stage": "evidence_extraction",
+              "delta_ms": 104669.7,
+              "severity": "info",
+              "message": "Extracted 30 per-source finding(s) across 6 source(s) (28 unique, 2 duplicate(s) merged, 0 conflict(s) preserved)."
+            },
+            {
+              "stage": "claim_verification",
+              "delta_ms": 180.6,
+              "severity": "info",
+              "message": "Verified 28 claim(s): supported=13, partial=2, unsupported=4, contradicted=6, unverifiable=3 | semantic=disabled (disabled) (assessed=0/39, llm=0, cache=0, fallback=0, budget_skipped=0)."
+            },
+            {
+              "stage": "evidence_evaluation",
+              "delta_ms": 14549.2,
+              "severity": "info",
+              "message": "Calibrated evidence: INSUFFICIENT (0.00): support=13/28 full, 2 partial, 4 unsupported, 6 contradicted across 4 registrable domain(s) (4 hostname(s), 4 unique URL(s); domain-level proxy, not verified publisher independence)., contradictions=9, gaps=5."
+            },
+            {
+              "stage": "gap_analysis",
+              "delta_ms": 19.1,
+              "severity": "warning",
+              "message": "Proceeding to synthesis (stop_reason=max_iterations_reached)."
+            },
+            {
+              "stage": "synthesis",
+              "delta_ms": 24132.6,
+              "severity": "warning",
+              "message": "Synthesized cross-source research findings."
+            },
+            {
+              "stage": "report_generation",
+              "delta_ms": 38.9,
+              "severity": "info",
+              "message": "Generated structured Markdown, HTML, and JSON reports."
+            },
+            {
+              "stage": "completion",
+              "delta_ms": 6.8,
+              "severity": "warning",
+              "message": "Research stopped because the maximum iteration limit was reached."
+            },
+            {
+              "stage": "completed",
+              "delta_ms": 206.1,
+              "severity": "info",
+              "message": "Task completed in 159096ms."
+            }
+          ],
+          "metrics": {
+            "sources_collected": 6,
+            "sources_usable": 6,
+            "findings_total": 28,
+            "supported_count": 13,
+            "partial_count": 2,
+            "contradicted_count": 6,
+            "unsupported_count": 4,
+            "unverifiable_count": 3,
+            "citations_valid_count": 28,
+            "citations_checked_count": 28,
+            "citation_validity_rate": 1.0,
+            "evidence_support_rate": 0.536,
+            "confidence_level": "insufficient",
+            "confidence_score": 0.0,
+            "report_complete": true,
+            "honest_insufficient_behavior": null
+          }
+        }
+      ],
+      "scores": {
+        "availability": "PASS",
+        "structured_output_rate": 1.0,
+        "english_assessment": "2/2 structured; 1/1 research completed",
+        "persian_assessment": "2/2 structured",
+        "research_completion_rate": 1.0,
+        "evidence_quality_summary": "sup=13, part=2, con=6, unsup=4, unver=3 (total=28)",
+        "citation_validity_rate": 1.0,
+        "mean_structured_latency_ms": 8564,
+        "research_elapsed_ms": 160801,
+        "deadline_safety": "safe_completion",
+        "reliability_failure_rate": 0.0,
+        "composite_index": 0.907,
+        "confidence_qualification": "low-to-moderate (single bounded research task + 4 structured checks)",
+        "formula_note": "weighted_index = 0.25*structured_output + 0.25*research_completion + 0.20*evidence_support_rate + 0.15*citation_validity + 0.15*deadline_safety"
+      },
+      "strengths": [],
+      "weaknesses": [],
+      "recommended_use_cases": []
+    },
+    {
+      "model_name": "mimo:latest",
+      "runtime": {
+        "discovered": true,
+        "available": true,
+        "is_default": false,
+        "connection_ok": true,
+        "parameter_size": "9.0B",
+        "quantization": "Q4_K_M",
+        "size_bytes": 5841049237,
+        "health_latency_ms": 70,
+        "first_response_latency_ms": 37787,
+        "total_inference_latency_ms": 72925,
+        "timeout_count": 0,
+        "transport_error_count": 0,
+        "invalid_response_count": 0,
+        "empty_response_count": 0,
+        "errors": []
+      },
+      "structured_output": {
+        "total_checks": 4,
+        "passed_checks": 2,
+        "valid_json_count": 2,
+        "schema_valid_count": 2,
+        "english_passed": 1,
+        "english_total": 2,
+        "persian_passed": 1,
+        "persian_total": 2,
+        "retries_used": 0,
+        "success_rate": 0.5,
+        "checks": [
+          {
+            "case_id": "so-en-analysis",
+            "language": "en",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": false,
+            "valid_json": false,
+            "schema_valid": false,
+            "required_fields_complete": false,
+            "language_preserved": false,
+            "retry_used": false,
+            "latency_ms": 37787,
+            "error_type": "invalid_json",
+            "error_message": "Model response did not contain a valid JSON object.",
+            "output_preview": "{\"title\":\"PostgreSQL MVCC and Concurrent Read-Write Handling\",\"normalized_question\":\"How does PostgreSQL's Multi-Version Concurrency Control (MVCC) mechanism manage concurrent read"
+          },
+          {
+            "case_id": "so-fa-analysis",
+            "language": "fa",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": false,
+            "valid_json": false,
+            "schema_valid": false,
+            "required_fields_complete": false,
+            "language_preserved": false,
+            "retry_used": false,
+            "latency_ms": 28678,
+            "error_type": "invalid_json",
+            "error_message": "Model response did not contain a valid JSON object.",
+            "output_preview": "{\"title\": \"مقایسه معماری REST و GraphQL در سیستم‌های وب\", \"normalized_question\": \"تفاوت معماری REST و GraphQL در سیستم‌های وب چیست؟\", \"objective\": \"بررسی و مقایسه معماری REST و Gra"
+          },
+          {
+            "case_id": "so-en-extraction",
+            "language": "en",
+            "schema_name": "ExtractionOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 3125,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{\"findings\":[{\"subquestion\":\"How does SQLite WAL mode enable concurrent readers with a single writer?\",\"claim\":\"SQLite WAL mode allows concurrent readers with a single writer by ap"
+          },
+          {
+            "case_id": "so-fa-synthesis",
+            "language": "fa",
+            "schema_name": "SynthesisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 3332,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{\"executive_summary\": \"FastAPI با استفاده از تایپ‌هینت‌های پایتون و Pydantic، اعتبارسنجی خودکار ورودی‌های API را فراهم می‌کند.\", \"synthesis_notes\": \"این یافته نشان می‌دهد که توسعه‌"
+          }
+        ]
+      },
+      "research_runs": [
+        {
+          "case_id": "en-factual-established",
+          "language": "en",
+          "execution_mode": "live",
+          "task_id": "16b99594-69d6-4f2e-8217-c7b1921516ea",
+          "report_id": "49356813-5599-4550-a4f9-5ba33625348f",
+          "status": "completed",
+          "progress": 100,
+          "stop_reason": "max_iterations_reached",
+          "research_outcome": "partial",
+          "deadline_status": "safe_completion",
+          "elapsed_ms": 261181,
+          "error_message": null,
+          "stages_completed": [
+            "intake",
+            "question_analysis",
+            "research_planning",
+            "search",
+            "source_collection",
+            "evidence_extraction",
+            "claim_verification",
+            "evidence_evaluation",
+            "gap_analysis",
+            "synthesis",
+            "report_generation",
+            "completion",
+            "completed"
+          ],
+          "stages_degraded": [],
+          "stage_timings": [
+            {
+              "stage": "intake",
+              "delta_ms": 0.0,
+              "severity": "info",
+              "message": "Started research task: Eval 9.1 [mimo:latest] en-factual-established"
+            },
+            {
+              "stage": "intake",
+              "delta_ms": 118.8,
+              "severity": "info",
+              "message": "Validated and normalized research question."
+            },
+            {
+              "stage": "question_analysis",
+              "delta_ms": 6168.5,
+              "severity": "info",
+              "message": "Decomposed question into 5 subquestions."
+            },
+            {
+              "stage": "research_planning",
+              "delta_ms": 2890.4,
+              "severity": "info",
+              "message": "Prepared research plan with 2 initial queries."
+            },
+            {
+              "stage": "search",
+              "delta_ms": 2101.4,
+              "severity": "info",
+              "message": "Iteration 1: executed 2 searches via duckduckgo, found 11 candidate results."
+            },
+            {
+              "stage": "source_collection",
+              "delta_ms": 7560.7,
+              "severity": "info",
+              "message": "Collected and validated 6 new sources (6 total)."
+            },
+            {
+              "stage": "evidence_extraction",
+              "delta_ms": 210687.0,
+              "severity": "info",
+              "message": "Extracted 8 per-source finding(s) across 6 source(s) (8 unique, 0 duplicate(s) merged, 0 conflict(s) preserved)."
+            },
+            {
+              "stage": "claim_verification",
+              "delta_ms": 41.6,
+              "severity": "info",
+              "message": "Verified 8 claim(s): supported=3, partial=0, unsupported=3, contradicted=2, unverifiable=0 | semantic=disabled (disabled) (assessed=0/8, llm=0, cache=0, fallback=0, budget_skipped=0)."
+            },
+            {
+              "stage": "evidence_evaluation",
+              "delta_ms": 16319.2,
+              "severity": "info",
+              "message": "Calibrated evidence: INSUFFICIENT (0.00): support=3/8 full, 0 partial, 3 unsupported, 2 contradicted across 2 registrable domain(s) (2 hostname(s), 2 unique URL(s); domain-level proxy, not verified publisher independence)., contradictions=5, gaps=6."
+            },
+            {
+              "stage": "gap_analysis",
+              "delta_ms": 17.7,
+              "severity": "warning",
+              "message": "Proceeding to synthesis (stop_reason=max_iterations_reached)."
+            },
+            {
+              "stage": "synthesis",
+              "delta_ms": 13002.0,
+              "severity": "warning",
+              "message": "Synthesized cross-source research findings."
+            },
+            {
+              "stage": "report_generation",
+              "delta_ms": 36.4,
+              "severity": "info",
+              "message": "Generated structured Markdown, HTML, and JSON reports."
+            },
+            {
+              "stage": "completion",
+              "delta_ms": 13.4,
+              "severity": "warning",
+              "message": "Research stopped because the maximum iteration limit was reached."
+            },
+            {
+              "stage": "completed",
+              "delta_ms": 160.7,
+              "severity": "info",
+              "message": "Task completed in 259079ms."
+            }
+          ],
+          "metrics": {
+            "sources_collected": 6,
+            "sources_usable": 6,
+            "findings_total": 8,
+            "supported_count": 3,
+            "partial_count": 0,
+            "contradicted_count": 2,
+            "unsupported_count": 3,
+            "unverifiable_count": 0,
+            "citations_valid_count": 8,
+            "citations_checked_count": 8,
+            "citation_validity_rate": 1.0,
+            "evidence_support_rate": 0.375,
+            "confidence_level": "insufficient",
+            "confidence_score": 0.0,
+            "report_complete": true,
+            "honest_insufficient_behavior": null
+          }
+        }
+      ],
+      "scores": {
+        "availability": "PASS",
+        "structured_output_rate": 0.5,
+        "english_assessment": "1/2 structured; 1/1 research completed",
+        "persian_assessment": "1/2 structured",
+        "research_completion_rate": 1.0,
+        "evidence_quality_summary": "sup=3, part=0, con=2, unsup=3, unver=0 (total=8)",
+        "citation_validity_rate": 1.0,
+        "mean_structured_latency_ms": 18230,
+        "research_elapsed_ms": 261181,
+        "deadline_safety": "safe_completion",
+        "reliability_failure_rate": 0.4,
+        "composite_index": 0.75,
+        "confidence_qualification": "low-to-moderate (single bounded research task + 4 structured checks)",
+        "formula_note": "weighted_index = 0.25*structured_output + 0.25*research_completion + 0.20*evidence_support_rate + 0.15*citation_validity + 0.15*deadline_safety"
+      },
+      "strengths": [],
+      "weaknesses": [],
+      "recommended_use_cases": []
+    },
+    {
+      "model_name": "dirty:latest",
+      "runtime": {
+        "discovered": true,
+        "available": true,
+        "is_default": false,
+        "connection_ok": true,
+        "parameter_size": "9.2B",
+        "quantization": "Q4_K_M",
+        "size_bytes": 5761059539,
+        "health_latency_ms": 70,
+        "first_response_latency_ms": 13176,
+        "total_inference_latency_ms": 25141,
+        "timeout_count": 0,
+        "transport_error_count": 0,
+        "invalid_response_count": 0,
+        "empty_response_count": 0,
+        "errors": []
+      },
+      "structured_output": {
+        "total_checks": 4,
+        "passed_checks": 3,
+        "valid_json_count": 4,
+        "schema_valid_count": 3,
+        "english_passed": 1,
+        "english_total": 2,
+        "persian_passed": 2,
+        "persian_total": 2,
+        "retries_used": 0,
+        "success_rate": 0.75,
+        "checks": [
+          {
+            "case_id": "so-en-analysis",
+            "language": "en",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 13176,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"title\": \"PostgreSQL MVCC and Concurrent Reads/Writes\",   \"normalized_question\": \"Explain how PostgreSQL's Multi-Version Concurrency Control (MVCC) manages concurrent read and "
+          },
+          {
+            "case_id": "so-fa-analysis",
+            "language": "fa",
+            "schema_name": "QuestionAnalysisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 3576,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{ \"title\": \"تفاوت معماری REST و GraphQL در سیستم‌های وب\", \"normalized_question\": \"تفاوت معماری REST و GraphQL در سیستم‌های وب چیست؟\", \"objective\": \"بررسی و مقایسه معماری REST و Gra"
+          },
+          {
+            "case_id": "so-en-extraction",
+            "language": "en",
+            "schema_name": "ExtractionOutput",
+            "success": false,
+            "valid_json": true,
+            "schema_valid": false,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 4444,
+            "error_type": "schema_validation_error",
+            "error_message": "1 validation error(s)",
+            "output_preview": "{   \"findings\": [     {       \"subquestion\": \"How does SQLite WAL mode handle concurrent readers and writers?\",       \"claim\": \"SQLite WAL mode allows concurrent readers with a sin"
+          },
+          {
+            "case_id": "so-fa-synthesis",
+            "language": "fa",
+            "schema_name": "SynthesisOutput",
+            "success": true,
+            "valid_json": true,
+            "schema_valid": true,
+            "required_fields_complete": true,
+            "language_preserved": true,
+            "retry_used": false,
+            "latency_ms": 3938,
+            "error_type": null,
+            "error_message": null,
+            "output_preview": "{   \"executive_summary\": \"FastAPI یک فریمورک وب API با سرعت بالا است که از تایپ‌هینت‌های پایتون و Pydantic برای اعتبارسنجی خودکار ورودی‌ها استفاده می‌کند.\",   \"synthesis_notes\": \"F"
+          }
+        ]
+      },
+      "research_runs": [
+        {
+          "case_id": "en-factual-established",
+          "language": "en",
+          "execution_mode": "live",
+          "task_id": "5f7e10f9-1e97-457f-91e9-2f13e7591007",
+          "report_id": "295f9ab5-198c-483c-b654-c1b1c3e2f398",
+          "status": "completed",
+          "progress": 100,
+          "stop_reason": "max_iterations_reached",
+          "research_outcome": "partial",
+          "deadline_status": "safe_completion",
+          "elapsed_ms": 100508,
+          "error_message": null,
+          "stages_completed": [
+            "intake",
+            "question_analysis",
+            "research_planning",
+            "search",
+            "source_collection",
+            "evidence_extraction",
+            "claim_verification",
+            "evidence_evaluation",
+            "gap_analysis",
+            "synthesis",
+            "report_generation",
+            "completion",
+            "completed"
+          ],
+          "stages_degraded": [],
+          "stage_timings": [
+            {
+              "stage": "intake",
+              "delta_ms": 0.0,
+              "severity": "info",
+              "message": "Started research task: Eval 9.1 [dirty:latest] en-factual-established"
+            },
+            {
+              "stage": "intake",
+              "delta_ms": 108.8,
+              "severity": "info",
+              "message": "Validated and normalized research question."
+            },
+            {
+              "stage": "question_analysis",
+              "delta_ms": 4995.8,
+              "severity": "info",
+              "message": "Decomposed question into 5 subquestions."
+            },
+            {
+              "stage": "research_planning",
+              "delta_ms": 2537.1,
+              "severity": "info",
+              "message": "Prepared research plan with 2 initial queries."
+            },
+            {
+              "stage": "search",
+              "delta_ms": 2045.2,
+              "severity": "info",
+              "message": "Iteration 1: executed 2 searches via duckduckgo, found 12 candidate results."
+            },
+            {
+              "stage": "source_collection",
+              "delta_ms": 7143.5,
+              "severity": "info",
+              "message": "Collected and validated 6 new sources (6 total)."
+            },
+            {
+              "stage": "evidence_extraction",
+              "delta_ms": 66977.5,
+              "severity": "info",
+              "message": "Extracted 13 per-source finding(s) across 6 source(s) (13 unique, 0 duplicate(s) merged, 1 conflict(s) preserved)."
+            },
+            {
+              "stage": "claim_verification",
+              "delta_ms": 57.4,
+              "severity": "info",
+              "message": "Verified 13 claim(s): supported=8, partial=4, unsupported=1, contradicted=0, unverifiable=0 | semantic=disabled (disabled) (assessed=0/15, llm=0, cache=0, fallback=0, budget_skipped=0)."
+            },
+            {
+              "stage": "evidence_evaluation",
+              "delta_ms": 5143.2,
+              "severity": "info",
+              "message": "Calibrated evidence: INSUFFICIENT (0.12): support=8/13 full, 4 partial, 1 unsupported, 0 contradicted across 5 registrable domain(s) (5 hostname(s), 6 unique URL(s); domain-level proxy, not verified publisher independence)., contradictions=2, gaps=1."
+            },
+            {
+              "stage": "gap_analysis",
+              "delta_ms": 12.8,
+              "severity": "warning",
+              "message": "Proceeding to synthesis (stop_reason=max_iterations_reached)."
+            },
+            {
+              "stage": "synthesis",
+              "delta_ms": 8751.8,
+              "severity": "warning",
+              "message": "Synthesized cross-source research findings."
+            },
+            {
+              "stage": "report_generation",
+              "delta_ms": 26.7,
+              "severity": "info",
+              "message": "Generated structured Markdown, HTML, and JSON reports."
+            },
+            {
+              "stage": "completion",
+              "delta_ms": 28.0,
+              "severity": "warning",
+              "message": "Research stopped because the maximum iteration limit was reached."
+            },
+            {
+              "stage": "completed",
+              "delta_ms": 102.4,
+              "severity": "info",
+              "message": "Task completed in 97902ms."
+            }
+          ],
+          "metrics": {
+            "sources_collected": 6,
+            "sources_usable": 6,
+            "findings_total": 13,
+            "supported_count": 8,
+            "partial_count": 4,
+            "contradicted_count": 0,
+            "unsupported_count": 1,
+            "unverifiable_count": 0,
+            "citations_valid_count": 13,
+            "citations_checked_count": 13,
+            "citation_validity_rate": 1.0,
+            "evidence_support_rate": 0.923,
+            "confidence_level": "insufficient",
+            "confidence_score": 0.12,
+            "report_complete": true,
+            "honest_insufficient_behavior": null
+          }
+        }
+      ],
+      "scores": {
+        "availability": "PASS",
+        "structured_output_rate": 0.75,
+        "english_assessment": "1/2 structured; 1/1 research completed",
+        "persian_assessment": "2/2 structured",
+        "research_completion_rate": 1.0,
+        "evidence_quality_summary": "sup=8, part=4, con=0, unsup=1, unver=0 (total=13)",
+        "citation_validity_rate": 1.0,
+        "mean_structured_latency_ms": 6284,
+        "research_elapsed_ms": 100508,
+        "deadline_safety": "safe_completion",
+        "reliability_failure_rate": 0.2,
+        "composite_index": 0.922,
+        "confidence_qualification": "low-to-moderate (single bounded research task + 4 structured checks)",
+        "formula_note": "weighted_index = 0.25*structured_output + 0.25*research_completion + 0.20*evidence_support_rate + 0.15*citation_validity + 0.15*deadline_safety"
+      },
+      "strengths": [],
+      "weaknesses": [],
+      "recommended_use_cases": []
+    }
+  ]
+}
