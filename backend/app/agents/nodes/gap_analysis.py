@@ -8,14 +8,13 @@ from app.agents.multilingual import normalize_query_text
 from app.agents.nodes.common import (
     ResearchGraphDeps,
     count_supported_or_partial_findings,
+    get_deadline_policy,
     notify,
     remaining_budget_seconds,
     resolve_stop_reason_and_outcome,
     should_abort,
 )
 from app.agents.state import ResearchGraphState
-
-_MIN_FOLLOW_UP_ITERATION_BUDGET_S = 80.0
 
 
 def make_gap_analysis_node(deps: ResearchGraphDeps):
@@ -53,11 +52,12 @@ def make_gap_analysis_node(deps: ResearchGraphDeps):
             and provider_configured
             and bool(new_queries)
         )
+        policy = get_deadline_policy(deps)
         remaining_s = remaining_budget_seconds(deps)
         budget_exhausted = (
             can_loop
             and remaining_s is not None
-            and remaining_s < _MIN_FOLLOW_UP_ITERATION_BUDGET_S
+            and remaining_s < policy.follow_up_iteration_reserve_s
         )
         if budget_exhausted:
             can_loop = False

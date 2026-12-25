@@ -732,7 +732,7 @@ class OllamaClient:
         json_mode: bool = False,
         think: bool | None = None,
         num_predict: int | None = None,
-        timeout_seconds: int | None = None,
+        timeout_seconds: int | float | None = None,
     ) -> OllamaGenerationResult:
         """Send a non-streaming chat completion request to Ollama."""
         if not model:

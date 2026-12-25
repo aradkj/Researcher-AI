@@ -12,7 +12,9 @@ from app.agents.nodes.common import (
     ExtractionOutput,
     QuoteRetryOutput,
     ResearchGraphDeps,
+    bounded_call_timeout,
     call_llm_json,
+    get_deadline_policy,
     normalize_whitespace,
     notify,
     remaining_budget_seconds,
@@ -38,10 +40,10 @@ from app.agents.research_quality import (
 )
 from app.agents.state import CollectedSource, EvidenceItem, ExtractedFinding, ResearchGraphState
 from app.core.security import canonicalize_url
+from app.integrations.ollama.client import OllamaTimeoutError
 
 _MAX_EXCERPT_RETRIES_PER_SOURCE = 3
 _MAX_EXTRACTED_SOURCES = 10
-_MIN_EXTRACTION_SOURCE_BUDGET_S = 75.0
 
 
 def _source_content_hash(source: CollectedSource) -> str:
@@ -179,12 +181,13 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
         added_findings_total = 0
 
         # Process each usable source INDEPENDENTLY so unrelated texts are never merged before provenance
+        policy = get_deadline_policy(deps)
         budget_stopped_early = False
         for source in selected_usable:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
             rem_s = remaining_budget_seconds(deps)
-            if rem_s is not None and rem_s < _MIN_EXTRACTION_SOURCE_BUDGET_S:
+            if rem_s is not None and rem_s < policy.extraction_source_reserve_s:
                 budget_stopped_early = True
                 warn_ev = await notify(
                     deps,
@@ -249,7 +252,34 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             )
 
             try:
-                raw_data = await call_llm_json(deps, state["model_name"], prompt)
+                raw_data = await call_llm_json(
+                    deps,
+                    state["model_name"],
+                    prompt,
+                    reserve_s=policy.optional_analysis_reserve_s,
+                )
+            except (TimeoutError, OllamaTimeoutError) as exc:
+                source["extraction_status"] = "failed"
+                extraction_failures.append(f"Extraction timed out for {src_url}: {exc}")
+                budget_stopped_early = True
+                rem_after = remaining_budget_seconds(deps)
+                warn_ev = await notify(
+                    deps,
+                    "evidence_extraction",
+                    "warning",
+                    (
+                        f"Bounded extraction call timed out for {src_url}; stopping extraction "
+                        f"to preserve remaining time ({max(0, int(rem_after or 0))}s left) for finalization."
+                    ),
+                    64,
+                    {
+                        "time_budget_stop": True,
+                        "source_url": src_url,
+                        "remaining_seconds": round(max(0.0, rem_after), 1) if rem_after is not None else None,
+                    },
+                )
+                events_out.append(warn_ev)
+                break
             except Exception as exc:
                 source["extraction_status"] = "failed"
                 extraction_failures.append(f"Extraction failed for {src_url}: {exc}")
@@ -306,11 +336,17 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                             break
 
                 # At most ONE bounded targeted retry when initial quote is missing/paraphrased/unverified
+                retry_budget = (
+                    bounded_call_timeout(deps, reserve_s=policy.optional_analysis_reserve_s)
+                    if match_type not in {"exact", "normalized"}
+                    else 0.0
+                )
                 if (
                     match_type not in {"exact", "normalized"}
                     and chunks
                     and retries_for_source < _MAX_EXCERPT_RETRIES_PER_SOURCE
                     and not should_abort(state, deps)
+                    and retry_budget != 0.0
                 ):
                     target_chunk = _select_best_chunk(claim, chunks)
                     retries_for_source += 1
@@ -330,7 +366,11 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
                     retry_prompt = build_exact_quote_retry_prompt(claim, chunk_block)
                     try:
                         retry_raw = await call_llm_json(
-                            deps, state["model_name"], retry_prompt, temperature=0.0
+                            deps,
+                            state["model_name"],
+                            retry_prompt,
+                            temperature=0.0,
+                            reserve_s=policy.optional_analysis_reserve_s,
                         )
                         retry_valid = QuoteRetryOutput.model_validate(retry_raw)
                         if retry_valid.found and retry_valid.exact_quote.strip():

@@ -9,7 +9,15 @@ from app.agents.multilingual import (
     detect_language,
     normalize_query_text,
 )
-from app.agents.nodes.common import ResearchGraphDeps, call_llm_json, notify, should_abort
+from app.agents.nodes.common import (
+    ResearchGraphDeps,
+    bounded_call_timeout,
+    call_llm_json,
+    get_deadline_policy,
+    notify,
+    remaining_budget_seconds,
+    should_abort,
+)
 from app.agents.prompts.templates import build_evaluation_prompt, wrap_untrusted_text
 from app.agents.research_quality import (
     VerificationResult,
@@ -20,6 +28,7 @@ from app.agents.research_quality import (
 )
 from app.agents.semantic_reasoning import evaluate_research_sufficiency
 from app.agents.state import ResearchGraphState
+from app.integrations.ollama.client import OllamaTimeoutError
 
 _MAX_EVALUATED_FINDINGS = 25
 
@@ -112,7 +121,31 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
             findings_block,
             safe_errors,
         )
-        data = await call_llm_json(deps, state["model_name"], prompt)
+        policy = get_deadline_policy(deps)
+        eval_budget_note: str | None = None
+        eval_timeout = bounded_call_timeout(deps, reserve_s=policy.finalization_reserve_s)
+        if eval_timeout == 0.0:
+            rem_now = remaining_budget_seconds(deps)
+            data: dict[str, Any] = {}
+            eval_budget_note = (
+                f"LLM evidence evaluation was skipped ({max(0, int(rem_now or 0))}s left) to "
+                "reserve time for synthesis and final report generation; deterministic calibration was preserved."
+            )
+        else:
+            try:
+                data = await call_llm_json(
+                    deps,
+                    state["model_name"],
+                    prompt,
+                    reserve_s=policy.finalization_reserve_s,
+                )
+            except (TimeoutError, OllamaTimeoutError):
+                rem_now = remaining_budget_seconds(deps)
+                data = {}
+                eval_budget_note = (
+                    f"LLM evidence evaluation timed out ({max(0, int(rem_now or 0))}s left); "
+                    "deterministic confidence calibration and collected findings were preserved."
+                )
 
         contradictions = list(state.get("contradictions", []))
         for c in data.get("contradictions", []):
@@ -121,6 +154,8 @@ def make_evidence_evaluation_node(deps: ResearchGraphDeps):
                 contradictions.append(cs)
         gaps = [str(g).strip() for g in data.get("gaps", []) if str(g).strip()]
         limitations = [str(lim).strip() for lim in data.get("limitations", []) if str(lim).strip()]
+        if eval_budget_note and eval_budget_note not in limitations:
+            limitations.append(eval_budget_note)
         for err in state.get("search_errors", []):
             if err not in limitations:
                 limitations.append(err)

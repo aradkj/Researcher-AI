@@ -81,3 +81,71 @@ Zero timeout increase, zero default model change, zero hardcoded model names, ze
 - Deadline-aware guards check *between* LLM calls; a single in-flight Ollama call cannot be preempted by the node itself (hard task `asyncio.wait_for()` still enforces the global ceiling).
 - For `deep` mode (`20` sources, `2` iterations) on `9B` models on RTX 3060 12GB, users should set `task_execution_timeout_seconds = 600` in Settings.
 - Local Windows PostgreSQL 19.0 remains untouched; PG 16 integration tests run live in GitHub Actions.
+
+---
+
+## 6. Deadline Safety Hardening and Final Release Verification
+
+### 6.1 Centralized `DeadlinePolicy` & Remaining-Budget-Aware Per-Call Timeouts
+
+Phase 9.0 replaced scattered per-node reserve constants (`75.0` / `80.0`) with a single frozen `DeadlinePolicy` dataclass and remaining-budget-aware timeout enforcement in [common.py](file:///C:/AI/resercher-agent/backend/app/agents/nodes/common.py):
+
+| Reserve Field | Default (s) | Purpose |
+|---|---:|---|
+| `follow_up_iteration_reserve_s` | `90.0` | Minimum remaining budget required for `gap_analysis` to schedule another iteration |
+| `extraction_source_reserve_s` | `60.0` | Minimum remaining budget required for `evidence_extraction` to begin another source |
+| `optional_analysis_reserve_s` | `40.0` | Reserve preserved from extraction/quote-retry/semantic-LLM calls |
+| `finalization_reserve_s` | `30.0` | Reserve preserved from optional LLM `evidence_evaluation` |
+| `persistence_margin_s` | `10.0` | Reserve preserved from LLM `synthesis` for deterministic report generation & DB commit |
+| `min_llm_call_timeout_s` | `5.0` | Floor below which calls skip/fall back instead of firing doomed requests |
+| `default_llm_call_timeout_s` | `120.0` | Per-call ceiling when ample budget remains |
+
+Key hardening changes:
+
+1. [client.py](file:///C:/AI/resercher-agent/backend/app/integrations/ollama/client.py): Widened `OllamaClient.chat(..., timeout_seconds: int | float | None = None)` for sub-second precision.
+2. [common.py](file:///C:/AI/resercher-agent/backend/app/agents/nodes/common.py): Added `DeadlinePolicy`, `DEFAULT_DEADLINE_POLICY`, `get_deadline_policy()`, `bounded_call_timeout()`, and optional `reserve_s` on `call_llm_json()` (capping both the initial request and the optional JSON-repair retry via `timeout_seconds` + `asyncio.wait_for(..., timeout=call_timeout + 1.0)`).
+3. [gap_analysis.py](file:///C:/AI/resercher-agent/backend/app/agents/nodes/gap_analysis.py): Reads `policy.follow_up_iteration_reserve_s` instead of a local constant.
+4. [evidence_extraction.py](file:///C:/AI/resercher-agent/backend/app/agents/nodes/evidence_extraction.py): Passes `reserve_s=policy.optional_analysis_reserve_s`, catches `(TimeoutError, OllamaTimeoutError)` to break cleanly leaving unprocessed/timed-out sources unhashed and retryable, and checks `bounded_call_timeout()` before running/counting quote-repair retries (never dropping the extracted finding).
+5. [claim_verification.py](file:///C:/AI/resercher-agent/backend/app/agents/nodes/claim_verification.py): Skips remaining optional semantic LLM assessments when `remaining < policy.optional_analysis_reserve_s`, recording them in `budget_skipped_pairs` while preserving deterministic claim verification.
+6. [evidence_evaluation.py](file:///C:/AI/resercher-agent/backend/app/agents/nodes/evidence_evaluation.py): Skips or falls back cleanly from optional LLM evaluation on low budget or timeout while preserving deterministic confidence calibration, freshness, independence, and sufficiency.
+7. [synthesis.py](file:///C:/AI/resercher-agent/backend/app/agents/nodes/synthesis.py): Added `_build_deterministic_synthesis()` fallback on low budget or timeout, strictly separating verified, contradicted, and unverified findings so `report_generation` always persists a real, non-hallucinated report.
+
+> **Cancellation limitation (honest note):** While `httpx` and `asyncio.wait_for` cancel the client-side wait deterministically when a bounded call hits its deadline, an in-flight HTTP request to Ollama may finish generating server-side briefly after client disconnection.
+
+### 6.2 Adversarial Mocked-Clock Verification
+
+Expanded [test_model_reliability_budget.py](file:///C:/AI/resercher-agent/backend/tests/test_model_reliability_budget.py) to **16 deterministic tests** (`16 passed in 1.24s`), including:
+- `DeadlinePolicy` ordering invariants and `remaining_budget_seconds` boundaries.
+- `bounded_call_timeout` floor/ceiling/skip semantics.
+- `call_llm_json` bounded timeout forwarding, immediate skip on depleted budget, blocked JSON-repair retry after a slow first call, and `asyncio.wait_for` guard against unresponsive clients.
+- `gap_analysis` boundary continuation (`90.0s`) and graceful stop (`89.9s`).
+- `evidence_extraction` early stop before batch, mid-batch stop leaving unprocessed source unhashed, clean break on `OllamaTimeoutError`, and quote-retry skip preserving the extracted finding (this test caught and fixed an early `continue` defect during implementation).
+- `claim_verification` semantic LLM skip under tight budget.
+- `evidence_evaluation` skip and timeout fallback preserving deterministic calibration.
+- `synthesis` deterministic fallback strictly separating verified, contradicted, and unverified claims.
+
+### 6.3 Live Bounded `ornith:latest` Verification (`300s` Default Timeout)
+
+- **Task ID:** `af5b3b96-bb54-4420-9b5c-fb0ea13603ba` (`standard`, `max_iterations=2`, `max_searches=12`, `max_sources=20`, `default_model` unchanged at `qwen2.5:7b-instruct`, `task_execution_timeout_seconds = 300`)
+- **Terminal Outcome:** `status = completed`, `progress = 100`, **`elapsed = 290,889 ms` (`290.9s`)**, `stop_reason = insufficient_evidence`, `research_outcome = partial`, `error = ""`
+- **Persisted Report:** `9ab15302-1e4c-4a43-8806-f1287b62a858` (`sources = 20`, `findings = 31`, `confidence_level = insufficient`)
+- **Exact Event Evidence (Seq 7–15):**
+  - **Seq 7 (`evidence_extraction`, `warning`):** `Bounded extraction call timed out for https://docs.langchain.com/oss/python/langgraph/persistence; stopping extraction to preserve remaining time (38s left) for finalization.`
+  - **Seq 8 (`evidence_extraction`, `info`):** `Extracted 31 per-source finding(s) across 10 source(s) (31 unique, 0 duplicate(s) merged, 1 conflict(s) preserved).`
+  - **Seq 9 (`claim_verification`, `+0.5s`):** `Verified 31 claim(s): supported=24, partial=4, unsupported=3, contradicted=0, unverifiable=0`
+  - **Seq 10 (`evidence_evaluation`, `+8.6s`):** Deterministic calibration + evaluation completed across `5` registrable domains.
+  - **Seq 11 (`gap_analysis`, `+0.1s`):** `Proceeding to synthesis (stop_reason=insufficient_evidence).`
+  - **Seq 12 (`synthesis`, `+19.9s`):** `Synthesized cross-source research findings.`
+  - **Seq 13 (`report_generation`, `+0.3s`):** `Generated structured Markdown, HTML, and JSON reports.`
+  - **Seq 15 (`completed`, `+0.4s`):** `Task completed in 290889ms.`
+
+### 6.4 Final Regression Suite Summary
+
+- **Backend `ruff check`:** `All checks passed!`
+- **Backend `mypy app`:** `Success: no issues found in 72 source files`
+- **Backend `alembic heads`:** `b2d5f8a1c309 (head)`
+- **Backend `pytest -m "not live"`:** **`896 passed, 12 skipped, 1 warning in 47.40s`** (`12` PG integration tests skip locally because `TEST_POSTGRES_URL` is unset; they run live in GitHub Actions)
+- **Frontend `typecheck`:** PASS (`tsc --noEmit`)
+- **Frontend `vitest`:** **`5 passed (5), 31 passed (31)`**
+- **Frontend `build`:** PASS (`vite build` in `10.97s`)
+- **Runtime Health:** FastAPI healthy, PostgreSQL 16 (`5433`) healthy, Ollama `v0.40.25` healthy (`5` models discovered, default `qwen2.5:7b-instruct`), timeout `300s`.

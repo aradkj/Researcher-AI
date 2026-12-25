@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.agents.nodes.common import ResearchGraphDeps, notify, should_abort, stable_id
+from app.agents.nodes.common import (
+    ResearchGraphDeps,
+    get_deadline_policy,
+    notify,
+    remaining_budget_seconds,
+    should_abort,
+    stable_id,
+)
 from app.agents.research_quality import _is_excerpt_verified, verify_claim_against_evidence
 from app.agents.semantic_reasoning import (
     SemanticReasoningEngine,
@@ -315,9 +322,15 @@ def make_claim_verification_node(deps: ResearchGraphDeps):
         per_finding_assessments: list[list[dict[str, Any]]] = [[] for _ in findings]
         claim_language = str(state.get("question_language") or "unknown")
 
+        policy = get_deadline_policy(deps)
         for f_idx, linked_ev, link_role in scheduled:
             if should_abort(state, deps):
                 return {"cancelled": True, "status": "cancelled", "current_stage": "cancelled"}
+            rem_s = remaining_budget_seconds(deps)
+            if rem_s is not None and rem_s < policy.optional_analysis_reserve_s:
+                per_finding_budget_skips[f_idx] += 1
+                budget_skipped_pairs += 1
+                continue
             assert engine is not None  # guaranteed when `scheduled` is non-empty
             finding = findings[f_idx]
             claim_id = str(finding["finding_id"])

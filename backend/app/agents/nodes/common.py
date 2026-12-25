@@ -109,8 +109,43 @@ class ResearchGraphDeps:
     semantic_reasoning_enabled: bool = False
     semantic_reasoning_timeout_seconds: int = 30
     semantic_reasoning_max_pairs: int = 12
-    # Optional monotonic wall-clock deadline for graceful completion before hard timeout
+    # Optional monotonic wall-clock deadline and centralized policy for graceful completion
     deadline_monotonic: float | None = None
+    deadline_policy: DeadlinePolicy | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DeadlinePolicy:
+    """Centralized, model-agnostic deadline reserves for graceful task finalization.
+
+    All timings are wall-clock seconds relative to `deps.deadline_monotonic`.
+    """
+
+    # Minimum remaining budget required to start a whole new follow-up research iteration
+    follow_up_iteration_reserve_s: float = 90.0
+    # Minimum remaining budget required to start extracting the next source
+    extraction_source_reserve_s: float = 60.0
+    # Reserve kept for optional LLM analysis (semantic reasoning, LLM evidence evaluation)
+    optional_analysis_reserve_s: float = 40.0
+    # Reserve kept exclusively for synthesis + report generation + DB persistence
+    finalization_reserve_s: float = 30.0
+    # Minimum margin kept for deterministic report generation & DB commit
+    persistence_margin_s: float = 10.0
+    # Floor for any bounded LLM call timeout (seconds); below this we skip instead of firing a doomed call
+    min_llm_call_timeout_s: float = 5.0
+    # Default per-call ceiling when remaining budget is ample
+    default_llm_call_timeout_s: float = 120.0
+
+
+DEFAULT_DEADLINE_POLICY = DeadlinePolicy()
+
+
+def get_deadline_policy(deps: ResearchGraphDeps) -> DeadlinePolicy:
+    """Return the active `DeadlinePolicy`, falling back to defaults for mock/legacy deps."""
+    policy = getattr(deps, "deadline_policy", None)
+    if isinstance(policy, DeadlinePolicy):
+        return policy
+    return DEFAULT_DEADLINE_POLICY
 
 
 def remaining_budget_seconds(deps: ResearchGraphDeps) -> float | None:
@@ -119,6 +154,39 @@ def remaining_budget_seconds(deps: ResearchGraphDeps) -> float | None:
     if not isinstance(deadline, (int, float)):
         return None
     return float(deadline) - time.monotonic()
+
+
+def bounded_call_timeout(
+    deps: ResearchGraphDeps,
+    *,
+    reserve_s: float,
+    default_timeout_s: float | None = None,
+    min_timeout_s: float | None = None,
+) -> float | None:
+    """Compute a per-call timeout that preserves `reserve_s` for downstream finalization.
+
+    Returns:
+        - `None` when no task deadline is configured (unbounded).
+        - `0.0` when remaining budget cannot satisfy `reserve_s + min_timeout_s` (caller should skip/fallback).
+        - A positive float capped to `default_timeout_s` otherwise.
+    """
+    remaining = remaining_budget_seconds(deps)
+    if remaining is None:
+        return None
+    policy = get_deadline_policy(deps)
+    floor = policy.min_llm_call_timeout_s if min_timeout_s is None else min_timeout_s
+    ceiling = default_timeout_s
+    if ceiling is None:
+        client_timeout = getattr(getattr(deps, "ollama", None), "timeout_seconds", None)
+        ceiling = (
+            float(client_timeout)
+            if isinstance(client_timeout, (int, float)) and client_timeout > 0
+            else policy.default_llm_call_timeout_s
+        )
+    usable = remaining - max(0.0, reserve_s)
+    if usable < floor:
+        return 0.0
+    return round(min(float(ceiling), usable), 2)
 
 
 def utc_iso() -> str:
@@ -298,20 +366,53 @@ async def call_llm_json(
     user_prompt: str,
     *,
     temperature: float | None = None,
+    reserve_s: float | None = None,
 ) -> dict[str, Any]:
-    """Call Ollama in JSON mode and parse the response, with one strict retry on parse error."""
+    """Call Ollama in JSON mode and parse the response, with one strict retry on parse error.
+
+    When `reserve_s` is provided and `deps.deadline_monotonic` is set, both the initial call
+    and the optional JSON-repair retry are capped so downstream finalization keeps its reserve.
+    Raises `TimeoutError` immediately if insufficient budget remains.
+    """
     effective_temp = deps.temperature if temperature is None else temperature
     effective_system = deps.system_prompt.strip() or SYSTEM_RESEARCHER
     messages = [
         {"role": "system", "content": effective_system},
         {"role": "user", "content": user_prompt},
     ]
-    result = await deps.ollama.chat(
-        model_name,
-        messages,
-        temperature=effective_temp,
-        json_mode=True,
-    )
+
+    async def _invoke(call_messages: list[dict[str, str]], call_temp: float):
+        if reserve_s is None:
+            return await deps.ollama.chat(
+                model_name,
+                call_messages,
+                temperature=call_temp,
+                json_mode=True,
+            )
+        call_timeout = bounded_call_timeout(deps, reserve_s=reserve_s)
+        if call_timeout == 0.0:
+            raise TimeoutError(
+                f"Insufficient task time budget remaining to preserve {reserve_s:.0f}s reserve."
+            )
+        if call_timeout is None:
+            return await deps.ollama.chat(
+                model_name,
+                call_messages,
+                temperature=call_temp,
+                json_mode=True,
+            )
+        return await asyncio.wait_for(
+            deps.ollama.chat(
+                model_name,
+                call_messages,
+                temperature=call_temp,
+                json_mode=True,
+                timeout_seconds=call_timeout,
+            ),
+            timeout=call_timeout + 1.0,
+        )
+
+    result = await _invoke(messages, effective_temp)
     try:
         return extract_json_object(result.content)
     except ValueError:
@@ -323,10 +424,5 @@ async def call_llm_json(
                 "content": "Return ONLY a valid raw JSON object matching the schema. No commentary.",
             },
         ]
-        retry_result = await deps.ollama.chat(
-            model_name,
-            retry_messages,
-            temperature=0.0,
-            json_mode=True,
-        )
+        retry_result = await _invoke(retry_messages, 0.0)
         return extract_json_object(retry_result.content)
