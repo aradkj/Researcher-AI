@@ -11,7 +11,7 @@ from app.agents.nodes.evidence_extraction import make_evidence_extraction_node
 from app.integrations.ollama.client import OllamaGenerationResult
 
 
-def _make_deps(llm_responses: list[dict[str, Any]]) -> MagicMock:
+def _make_deps(llm_responses: list[dict[str, Any] | Exception]) -> MagicMock:
     deps = MagicMock()
     deps.chunk_size = 1500
     deps.chunk_overlap = 150
@@ -22,21 +22,30 @@ def _make_deps(llm_responses: list[dict[str, Any]]) -> MagicMock:
     deps.is_cancelled = lambda: False
     deps.emit_event = AsyncMock()
     deps.ollama = MagicMock()
-    deps.ollama.chat = AsyncMock(
-        side_effect=[
-            OllamaGenerationResult(
-                model="qwen3.5:9b",
-                content=json.dumps(resp),
-                latency_ms=10,
-                eval_count=20,
+    side_effects: list[Any] = []
+    for resp in llm_responses:
+        if isinstance(resp, Exception):
+            side_effects.append(resp)
+        else:
+            side_effects.append(
+                OllamaGenerationResult(
+                    model="qwen3.5:9b",
+                    content=json.dumps(resp),
+                    latency_ms=10,
+                    eval_count=20,
+                )
             )
-            for resp in llm_responses
-        ]
-    )
+    deps.ollama.chat = AsyncMock(side_effect=side_effects)
     return deps
 
 
-def _src(url: str, content: str, source_id: str | None = None) -> dict[str, Any]:
+def _src(
+    url: str,
+    content: str = "",
+    *,
+    snippet: str = "",
+    source_id: str | None = None,
+) -> dict[str, Any]:
     s: dict[str, Any] = {
         "url": url,
         "final_url": url,
@@ -44,6 +53,7 @@ def _src(url: str, content: str, source_id: str | None = None) -> dict[str, Any]
         "title": url,
         "status": "fetched",
         "extracted_content": content,
+        "snippet": snippet,
     }
     if source_id:
         s["source_id"] = source_id
@@ -72,7 +82,9 @@ async def test_first_iter_extracts_and_second_iter_skips_unchanged_sources() -> 
         "normalized_question": "Face recognition pros and cons",
         "subquestions": ["What are benefits?"],
         "model_name": "qwen3.5:9b",
-        "sources": [_src("https://example.com/a", "Face recognition enables fast authentication in devices.")],
+        "sources": [
+            _src("https://example.com/a", "Face recognition enables fast authentication in devices.")
+        ],
         "findings": [],
         "evidence_items": [],
         "events": [],
@@ -136,7 +148,6 @@ async def test_new_source_is_extracted_while_existing_unchanged_is_skipped() -> 
     res1 = await node(state1)  # type: ignore[arg-type]
     assert deps.ollama.chat.call_count == 1
 
-    # Add genuinely new source B alongside unchanged A -> only B should be extracted
     state2 = {
         **state1,
         **res1,
@@ -195,7 +206,6 @@ async def test_changed_source_content_triggers_reextraction() -> None:
     res1 = await node(state1)  # type: ignore[arg-type]
     assert deps.ollama.chat.call_count == 1
 
-    # Same URL, NEW content -> hash changed -> MUST re-extract
     state2 = {
         **state1,
         **res1,
@@ -213,6 +223,137 @@ async def test_changed_source_content_triggers_reextraction() -> None:
 
 
 @pytest.mark.asyncio
+async def test_failed_extraction_is_not_hashed_and_remains_retryable() -> None:
+    p_ok = {
+        "findings": [
+            {
+                "subquestion": "Q",
+                "claim": "Recovered claim.",
+                "evidence_excerpt": "Recovered fact text.",
+                "source_url": "https://example.com/retry",
+                "claim_type": "fact",
+                "confidence": 0.8,
+            }
+        ],
+        "source_summaries": {},
+    }
+    deps = _make_deps([RuntimeError("transient error"), p_ok])
+    node = make_evidence_extraction_node(deps)
+    base_state: dict[str, Any] = {
+        "normalized_question": "Retry topic",
+        "subquestions": ["Q"],
+        "model_name": "qwen3.5:9b",
+        "sources": [_src("https://example.com/retry", "Recovered fact text.")],
+        "findings": [],
+        "evidence_items": [],
+        "events": [],
+        "stage_history": [],
+    }
+    res1 = await node(base_state)  # type: ignore[arg-type]
+    assert deps.ollama.chat.call_count == 1
+    assert res1["extracted_source_hashes"] == {}
+    assert res1["sources"][0]["extraction_status"] == "failed"
+
+    # Retry succeeds and records hash only after valid extraction
+    res2 = await node({**base_state, **res1})  # type: ignore[arg-type]
+    assert deps.ollama.chat.call_count == 2
+    assert len(res2["extracted_source_hashes"]) == 1
+    assert len(res2["findings"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_roundtrip_preserves_hashes_and_contradictions() -> None:
+    payload = {
+        "findings": [
+            {
+                "subquestion": "Q",
+                "claim": "Accuracy is high.",
+                "evidence_excerpt": "Accuracy is high in benchmarks.",
+                "source_url": "https://example.com/a",
+                "claim_type": "fact",
+                "confidence": 0.9,
+            }
+        ],
+        "source_summaries": {},
+    }
+    deps = _make_deps([payload])
+    node = make_evidence_extraction_node(deps)
+    state1: dict[str, Any] = {
+        "normalized_question": "Topic",
+        "subquestions": ["Q"],
+        "model_name": "qwen3.5:9b",
+        "sources": [_src("https://example.com/a", "Accuracy is high in benchmarks.")],
+        "findings": [],
+        "evidence_items": [],
+        "contradictions": ["Existing conflict preserved."],
+        "events": [],
+        "stage_history": [],
+    }
+    res1 = await node(state1)  # type: ignore[arg-type]
+    merged = {**state1, **res1}
+    # Simulate JSON checkpoint serialization & restoration
+    restored = json.loads(json.dumps(merged))
+
+    res2 = await node(restored)  # type: ignore[arg-type]
+    assert deps.ollama.chat.call_count == 1  # skipped via restored hash
+    assert res2["events"][-1]["payload"]["extraction_skipped"] is True
+    assert restored["contradictions"] == ["Existing conflict preserved."]
+    assert len(restored["findings"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_source_entries_in_same_batch_are_deduped() -> None:
+    p = {
+        "findings": [],
+        "source_summaries": {},
+    }
+    deps = _make_deps([p])
+    node = make_evidence_extraction_node(deps)
+    dup_a = _src("https://example.com/dup", "Identical text.", source_id="src-dup")
+    dup_b = _src("https://example.com/dup", "Identical text.", source_id="src-dup")
+    res = await node(
+        {  # type: ignore[arg-type]
+            "normalized_question": "Topic",
+            "subquestions": [],
+            "model_name": "qwen3.5:9b",
+            "sources": [dup_a, dup_b],
+            "findings": [],
+            "evidence_items": [],
+            "events": [],
+            "stage_history": [],
+        }
+    )
+    assert deps.ollama.chat.call_count == 1
+    assert res["skipped_extraction_sources_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_whitespace_only_sources_ignored_and_snippet_fallback_distinct_by_url() -> None:
+    p = {"findings": [], "source_summaries": {}}
+    deps = _make_deps([p, p])
+    node = make_evidence_extraction_node(deps)
+    res = await node(
+        {  # type: ignore[arg-type]
+            "normalized_question": "Topic",
+            "subquestions": [],
+            "model_name": "qwen3.5:9b",
+            "sources": [
+                _src("https://example.com/blank", "   ", snippet="   "),
+                _src("https://example.com/s1", "", snippet="Shared generic snippet."),
+                _src("https://example.com/s2", "", snippet="Shared generic snippet."),
+            ],
+            "findings": [],
+            "evidence_items": [],
+            "events": [],
+            "stage_history": [],
+        }
+    )
+    # Blank source ignored; s1 and s2 have distinct URLs -> BOTH extracted!
+    assert deps.ollama.chat.call_count == 2
+    assert len(res["extracted_source_hashes"]) == 2
+
+
+@pytest.mark.asyncio
 async def test_cancelled_before_extraction_does_not_call_llm() -> None:
     deps = _make_deps([])
     deps.is_cancelled = lambda: True
@@ -227,3 +368,4 @@ async def test_cancelled_before_extraction_does_not_call_llm() -> None:
     assert res["cancelled"] is True
     assert res["status"] == "cancelled"
     assert deps.ollama.chat.call_count == 0
+    assert "extracted_source_hashes" not in res

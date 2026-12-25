@@ -67,10 +67,15 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
         usable = [
             s
             for s in sources
-            if s.get("status") != "blocked" and (s.get("extracted_content") or s.get("snippet"))
+            if s.get("status") != "blocked"
+            and (
+                str(s.get("extracted_content") or "").strip()
+                or str(s.get("snippet") or "").strip()
+            )
         ]
         extracted_hashes: dict[str, str] = dict(state.get("extracted_source_hashes") or {})
         pending_usable: list[CollectedSource] = []
+        seen_pending_keys: set[tuple[str, str]] = set()
         skipped_already_extracted = 0
         for s in usable:
             s_url = str(s.get("final_url") or s.get("url") or "").strip()
@@ -78,9 +83,10 @@ def make_evidence_extraction_node(deps: ResearchGraphDeps):
             s_id = str(s.get("source_id") or stable_id("src", s_canon))
             s["source_id"] = s_id
             s_hash = _source_content_hash(s)
-            if extracted_hashes.get(s_id) == s_hash:
+            if extracted_hashes.get(s_id) == s_hash or (s_id, s_hash) in seen_pending_keys:
                 skipped_already_extracted += 1
             else:
+                seen_pending_keys.add((s_id, s_hash))
                 pending_usable.append(s)
 
         truncation_metrics: dict[str, Any] = dict(state.get("truncation_metrics") or {})
