@@ -5,12 +5,13 @@ import {
   Card,
   Empty,
   Input,
+  message,
   Select,
   Space,
   Table,
   Typography,
 } from "antd";
-import { DownloadOutlined, ReloadOutlined } from "@ant-design/icons";
+import { DownloadOutlined, FileWordOutlined, ReloadOutlined } from "@ant-design/icons";
 import { useNavigate } from "react-router";
 import { api } from "../api/client";
 import { formatDateTime, StatusTag } from "../components/StatusBadge";
@@ -27,6 +28,20 @@ export function ReportsPage() {
   const [confidence, setConfidence] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [exportingDocxId, setExportingDocxId] = useState<string | null>(null);
+
+  const handleExportDocx = async (reportId: string) => {
+    if (exportingDocxId === reportId) return;
+    setExportingDocxId(reportId);
+    try {
+      const { filename } = await api.downloadReportDocx(reportId);
+      message.success(`Exported ${filename}`);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "Failed to export Word document.");
+    } finally {
+      setExportingDocxId((curr) => (curr === reportId ? null : curr));
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -132,9 +147,18 @@ export function ReportsPage() {
             { title: "Generated", dataIndex: "generated_at", width: 180, render: formatDateTime },
             {
               title: "Export",
-              width: 210,
+              width: 300,
               render: (_, rec) => (
-                <Space size={4}>
+                <Space size={4} wrap>
+                  <Button
+                    size="small"
+                    icon={<FileWordOutlined />}
+                    loading={exportingDocxId === rec.id}
+                    disabled={exportingDocxId === rec.id}
+                    onClick={() => void handleExportDocx(rec.id)}
+                  >
+                    Export Word (.docx)
+                  </Button>
                   <Button
                     size="small"
                     icon={<DownloadOutlined />}

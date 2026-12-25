@@ -161,8 +161,47 @@ export const api = {
     params: { task_id?: string; confidence_level?: string; search?: string; page?: number; page_size?: number } = {},
   ) => request<PaginatedResponse<ReportSummary>>(`/reports${buildQuery(params)}`),
   getReport: (id: string) => request<ReportDetail>(`/reports/${encodeURIComponent(id)}`),
-  getReportExportUrl: (id: string, format: "markdown" | "html" | "json") =>
+  getReportExportUrl: (id: string, format: "markdown" | "html" | "json" | "docx") =>
     `${API_BASE_URL}/reports/${encodeURIComponent(id)}/export/${format}`,
+  downloadReportDocx: async (id: string): Promise<{ filename: string; blob: Blob }> => {
+    const response = await fetch(
+      `${API_BASE_URL}/reports/${encodeURIComponent(id)}/export/docx`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        },
+      },
+    );
+    if (!response.ok) {
+      let message = `Failed to export Word document (${response.status})`;
+      try {
+        const body = (await response.json()) as { message?: string };
+        if (body.message) message = body.message;
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new ApiError(message, response.status, "docx_export_error");
+    }
+    const disposition = response.headers.get("Content-Disposition") ?? "";
+    const match = disposition.match(/filename="([^"]+)"/i);
+    const rawName = match?.[1] ?? `research-report-${id.slice(0, 8)}.docx`;
+    const safeName = rawName.replace(/[^A-Za-z0-9._-]/g, "-") || "research-report.docx";
+    const filename = safeName.toLowerCase().endsWith(".docx") ? safeName : `${safeName}.docx`;
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    return { filename, blob };
+  },
 
   listSources: (
     params: { task_id?: string; domain?: string; status?: string; search?: string; page?: number; page_size?: number } = {},

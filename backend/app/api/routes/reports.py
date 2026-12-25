@@ -1,4 +1,4 @@
-"""Report listing, detail viewing, and safe export endpoints (Markdown, HTML, JSON)."""
+"""Report listing, detail viewing, and safe export endpoints (Markdown, HTML, JSON, DOCX)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,11 @@ from app.core.security import sanitize_filename
 from app.db.repositories.repositories import ReportRepository
 from app.db.session import get_db
 from app.schemas.api import PaginatedResponse, ReportDetailOut, ReportSummaryOut
+from app.services.docx_export_service import (
+    DOCX_MIME_TYPE,
+    build_safe_docx_filename,
+    generate_report_docx,
+)
 from app.services.event_service import record_audit
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -53,13 +58,31 @@ def get_report(report_id: str, db: Session = Depends(get_db)) -> ReportDetailOut
 @router.get("/{report_id}/export/{export_format}")
 def export_report(
     report_id: str,
-    export_format: Literal["markdown", "md", "html", "json"],
+    export_format: Literal["markdown", "md", "html", "json", "docx"],
     db: Session = Depends(get_db),
 ) -> Response:
-    """Export a persisted report safely as Markdown, HTML, or JSON download."""
+    """Export a persisted report safely as Markdown, HTML, JSON, or Word (.docx) download."""
     report = ReportRepository(db).get(report_id)
     if report is None:
         raise NotFoundError(f"Report '{report_id}' not found.")
+
+    if export_format == "docx":
+        docx_bytes = generate_report_docx(report)
+        filename = build_safe_docx_filename(report.title, report.id)
+        record_audit(
+            action="report.export",
+            resource_type="research_report",
+            resource_id=report.id,
+            details={"format": "docx"},
+        )
+        return Response(
+            content=docx_bytes,
+            media_type=DOCX_MIME_TYPE,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     slug = sanitize_filename(report.title.lower().replace(" ", "-"), max_length=60)
     short_id = sanitize_filename(report.id[:8], max_length=12)

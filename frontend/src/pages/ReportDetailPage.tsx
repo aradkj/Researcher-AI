@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Alert, Button, Card, Descriptions, Space, Spin, Table, Tabs, Tag, Typography } from "antd";
-import { ArrowLeftOutlined, DownloadOutlined } from "@ant-design/icons";
+import { Alert, Button, Card, Descriptions, message, Space, Spin, Table, Tabs, Tag, Typography } from "antd";
+import { ArrowLeftOutlined, DownloadOutlined, FileWordOutlined } from "@ant-design/icons";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useNavigate, useParams } from "react-router";
@@ -24,6 +24,20 @@ export function ReportDetailPage() {
   const [report, setReport] = useState<ReportDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [exportingDocx, setExportingDocx] = useState(false);
+
+  const handleExportDocx = async () => {
+    if (!report || exportingDocx) return;
+    setExportingDocx(true);
+    try {
+      const { filename } = await api.downloadReportDocx(report.id);
+      message.success(`Exported ${filename}`);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : "Failed to export Word document.");
+    } finally {
+      setExportingDocx(false);
+    }
+  };
 
   useEffect(() => {
     if (!id) return;
@@ -112,7 +126,16 @@ export function ReportDetailPage() {
           </Title>
           <StatusTag status={report.confidence_level} />
         </Space>
-        <Space>
+        <Space wrap>
+          <Button
+            type="primary"
+            icon={<FileWordOutlined />}
+            loading={exportingDocx}
+            disabled={exportingDocx}
+            onClick={() => void handleExportDocx()}
+          >
+            Export Word (.docx)
+          </Button>
           <Button icon={<DownloadOutlined />} href={api.getReportExportUrl(report.id, "markdown")}>
             Export Markdown
           </Button>
