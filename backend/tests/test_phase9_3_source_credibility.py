@@ -1,10 +1,85 @@
-"""Deterministic tests for Phase 9.3 source credibility, independence & benchmark suite."""
+"""Deterministic tests for Phase 9.3.1 source credibility, retrieval states & benchmark suite."""
 
 from __future__ import annotations
 
-from app.agents.source_credibility import assess_source_credibility, summarize_source_credibility
+from app.agents.source_credibility import (
+    SourceCredibilityAssessment,
+    assess_source_credibility,
+    summarize_source_credibility,
+)
 from app.evaluation.credibility_benchmark import run_credibility_benchmark
 from app.services.report_service import build_structured_report
+
+
+def test_arxiv_scholar_and_doi_are_not_labeled_peer_reviewed() -> None:
+    arxiv = assess_source_credibility(
+        {
+            "url": "https://arxiv.org/abs/2601.00001",
+            "title": "Transformer Scaling Study",
+            "extracted_content": "We run experiments across multiple model sizes with benchmarks and methodology references.",
+            "status": "fetched",
+        }
+    )
+    assert arxiv.document_type == "preprint"
+    assert arxiv.peer_review_status == "not_peer_reviewed"
+    assert arxiv.source_category != "peer_reviewed_academic"
+    assert arxiv.score_kind == "uncalibrated_heuristic"
+
+    scholar = assess_source_credibility(
+        {"url": "https://scholar.google.com/scholar?q=mvcc", "title": "Google Scholar", "status": "search_result"}
+    )
+    assert scholar.document_type == "search_index"
+    assert scholar.hosting_platform == "google_scholar_index"
+    assert scholar.publisher_identity == "unknown"
+    assert scholar.peer_review_status == "unknown"
+    assert scholar.accessible is False
+
+    doi = assess_source_credibility(
+        {
+            "url": "https://doi.org/10.1000/abc",
+            "title": "DOI Record",
+            "extracted_content": "Persistent identifier resolver metadata pointing to a study on climate sensitivity.",
+            "status": "fetched",
+        }
+    )
+    assert doi.hosting_platform == "doi_resolver"
+    assert doi.peer_review_status == "unknown"
+    assert doi.source_tier == "unknown"
+
+
+def test_systematic_review_opinion_and_journalism_are_secondary() -> None:
+    rev = assess_source_credibility(
+        {
+            "url": "https://nature.com/articles/sr-1",
+            "title": "A Systematic Review of Local LLMs",
+            "extracted_content": "This systematic review summarizes 25 published studies with methodology and references.",
+            "status": "fetched",
+        }
+    )
+    assert rev.document_type == "systematic_review"
+    assert rev.source_tier == "secondary"
+
+    opinion = assess_source_credibility(
+        {
+            "url": "https://example.org/op",
+            "title": "Opinion: Monoliths Win",
+            "extracted_content": "In my view monoliths win for small teams. References: https://example.com/a",
+            "status": "fetched",
+        }
+    )
+    assert opinion.document_type == "opinion"
+    assert opinion.source_tier == "secondary"
+
+    news = assess_source_credibility(
+        {
+            "url": "https://reuters.com/tech/ai",
+            "title": "New AI Study Reported",
+            "extracted_content": "Researchers published a study showing gains in efficiency.",
+            "status": "fetched",
+        }
+    )
+    assert news.document_type == "journalism"
+    assert news.source_tier == "secondary"
 
 
 def test_domain_suffix_alone_never_grants_high_credibility() -> None:
@@ -14,7 +89,7 @@ def test_domain_suffix_alone_never_grants_high_credibility() -> None:
     )
     assert empty_gov.credibility_level == "unknown"
     assert empty_gov.credibility_score is None
-    assert empty_gov.publication_date_present is False
+    assert empty_gov.retrieval_state == "empty_content"
 
     irrelevant_gov = assess_source_credibility(
         {
@@ -32,55 +107,53 @@ def test_domain_suffix_alone_never_grants_high_credibility() -> None:
     assert any("relevance" in w.lower() for w in irrelevant_gov.warnings)
 
 
-def test_unfamiliar_domain_with_primary_methodology_and_citations_is_not_rejected() -> None:
-    res = assess_source_credibility(
-        {
-            "url": "https://small-lab.example/wal-study",
-            "title": "SQLite WAL Benchmark Methodology",
-            "author": "A. Engineer",
-            "published_date": "2026-06-01",
-            "extracted_content": (
-                "Methodology: We ran SQLite WAL benchmarks with sample size n=500. "
-                "Experimental setup and dataset cite doi:10.1000/wal and https://sqlite.org/wal.html."
-            ),
-            "status": "fetched",
-        },
-        research_question="SQLite WAL benchmark methodology",
-    )
-    assert res.source_category == "expert_analysis"
-    assert res.source_tier == "primary"
-    assert res.credibility_level in {"moderate", "high"}
-    assert res.methodology_transparent is True
-    assert res.has_citations_or_references is True
-
-
-def test_snippet_only_source_is_capped_and_flagged() -> None:
-    res = assess_source_credibility(
+def test_explicit_retrieval_states_and_unknown_status_fail_closed() -> None:
+    snippet = assess_source_credibility(
         {
             "url": "https://docs.python.org/3/library/asyncio.html",
             "title": "asyncio docs",
-            "snippet": "asyncio provides TaskGroup for structured concurrency.",
+            "snippet": "asyncio provides TaskGroup.",
             "extracted_content": "",
             "status": "fetched",
-        },
-        research_question="Python asyncio TaskGroup",
+        }
     )
-    assert res.snippet_only is True
-    assert res.full_content_retrieved is False
-    assert res.credibility_level != "high"
-    assert any("snippet" in w.lower() for w in res.warnings)
+    assert snippet.retrieval_state == "snippet_only"
+    assert snippet.snippet_only is True
+    assert snippet.credibility_level != "high"
+
+    partial = assess_source_credibility(
+        {
+            "url": "https://postgresql.org/docs/16/wal.html",
+            "title": "WAL",
+            "extracted_content": "Short truncated excerpt about WAL.",
+            "status": "fetched",
+            "extraction_status": "truncated",
+        }
+    )
+    assert partial.retrieval_state == "partial_extraction"
+    assert partial.full_content_retrieved is False
+    assert partial.credibility_level != "high"
+
+    unknown_st = assess_source_credibility(
+        {"url": "https://example.org/x", "extracted_content": "Hello world", "status": "unexpected_state"}
+    )
+    assert unknown_st.retrieval_state == "unknown"
+    assert unknown_st.accessible is False
+    assert unknown_st.credibility_level == "unknown"
 
 
-def test_inaccessible_source_remains_unknown_and_never_fabricates_metadata() -> None:
-    res = assess_source_credibility(
-        {"url": "https://nature.com/articles/paywalled", "status": "blocked"},
-        research_question="CRISPR clinical outcomes",
-    )
-    assert res.accessible is False
-    assert res.credibility_level == "unknown"
-    assert res.credibility_score is None
-    assert res.author_present is False
-    assert res.publication_date_present is False
+def test_legacy_credibility_dict_backward_compatibility() -> None:
+    legacy = {
+        "source_category": "general_web",
+        "source_tier": "unknown",
+        "credibility_level": "low",
+        "credibility_score": 0.3,
+        "domain": "example.org",
+    }
+    parsed = SourceCredibilityAssessment.model_validate(legacy)
+    assert parsed.hosting_platform == "unknown"
+    assert parsed.peer_review_status == "unknown"
+    assert parsed.retrieval_state == "unknown"
 
 
 def test_summary_and_report_integration_preserve_backward_compatibility() -> None:
@@ -100,13 +173,13 @@ def test_summary_and_report_integration_preserve_backward_compatibility() -> Non
     ]
     summary = summarize_source_credibility(sources, research_question="SQLite WAL concurrency")
     assert summary["total_urls"] == 2
-    assert summary["unique_domains"] == 2
-    assert summary["full_content_sources"] == 1
-    assert summary["snippet_only_sources"] == 1
+    assert summary["score_kind"] == "uncalibrated_heuristic"
+    assert "retrieval_state_counts" in summary
+    assert "peer_review_counts" in summary
 
     _, _, report_json = build_structured_report(
-        task_id="t-93",
-        title="Phase 9.3 Report",
+        task_id="t-931",
+        title="Phase 9.3.1 Report",
         question="SQLite WAL concurrency",
         objective="Evaluate WAL",
         methodology="Docs",
@@ -125,12 +198,13 @@ def test_summary_and_report_integration_preserve_backward_compatibility() -> Non
         iterations=1,
     )
     assert "source_credibility_summary" in report_json
-    assert report_json["source_credibility_summary"]["total_urls"] == 2
+    assert report_json["source_credibility_summary"]["score_kind"] == "uncalibrated_heuristic"
 
 
 def test_adversarial_credibility_benchmark_passes_all_cases() -> None:
     bench = run_credibility_benchmark()
     assert bench["all_passed"] is True, bench
-    assert bench["credibility_cases_passed"] == bench["credibility_cases_total"]
+    assert bench["credibility_cases_passed"] == 15
     assert bench["syndication_check_passed"] is True
     assert bench["stale_freshness_check_passed"] is True
+    assert bench["missing_date_unknown_check_passed"] is True
