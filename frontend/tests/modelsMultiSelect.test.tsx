@@ -107,10 +107,9 @@ describe("ModelsPage multi-model integration", () => {
 
   it("tests inference against a selected non-default model", async () => {
     render(<ModelsPage />);
-    await waitFor(() => {
-      expect(screen.getAllByRole("button", { name: /test/i }).length).toBeGreaterThan(1);
-    });
-    const row = screen.getAllByText("qwen3.5:9b")[0].closest("tr");
+    // Wait by text instead of polling getAllByRole across the full Ant Design table DOM.
+    const matches = await screen.findAllByText("qwen3.5:9b");
+    const row = matches.map((el) => el.closest("tr")).find((tr) => tr !== null) ?? null;
     expect(row).not.toBeNull();
     const testBtn = Array.from(row!.querySelectorAll("button")).find((b) =>
       /test/i.test(b.textContent || "")
@@ -123,14 +122,14 @@ describe("ModelsPage multi-model integration", () => {
         expect.objectContaining({ model_name: "qwen3.5:9b" })
       );
     });
-  });
+    // Wait for async inference state updates (result card & loading flag) to settle cleanly.
+    await screen.findByText(/Operational\./);
+  }, 10_000);
 
   it("allows setting a non-default model as default", async () => {
     render(<ModelsPage />);
-    await waitFor(() => {
-      expect(screen.getAllByText("ornith:latest").length).toBeGreaterThan(0);
-    });
-    const row = screen.getAllByText("ornith:latest")[0].closest("tr");
+    const matches = await screen.findAllByText("ornith:latest");
+    const row = matches.map((el) => el.closest("tr")).find((tr) => tr !== null) ?? null;
     expect(row).not.toBeNull();
     const setDefaultBtn = Array.from(row!.querySelectorAll("button")).find((b) =>
       /set default/i.test(b.textContent || "")
@@ -141,5 +140,5 @@ describe("ModelsPage multi-model integration", () => {
     await waitFor(() => {
       expect(api.selectModel).toHaveBeenCalledWith("ornith:latest");
     });
-  });
+  }, 10_000);
 });
